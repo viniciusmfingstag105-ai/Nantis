@@ -27,6 +27,7 @@ export const ErrorCodes = {
   AI_TOOL_INPUT_INVALID: { http: 422, origin: 'system', message: 'Não foi possível concluir a ação.' },
   USAGE_LIMIT_REACHED: { http: 429, origin: 'user', message: 'Limite do plano atingido.' },
   RATE_LIMITED: { http: 429, origin: 'user', message: 'Muitas requisições. Tente em instantes.' },
+  NOT_FOUND: { http: 404, origin: 'user', message: 'Recurso não encontrado.' },
   INTERNAL_ERROR: { http: 500, origin: 'system', message: 'Erro inesperado.' },
 } as const;
 

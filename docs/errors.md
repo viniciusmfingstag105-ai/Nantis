@@ -27,4 +27,5 @@ Origem: **usuário** (entrada inválida, ação não permitida) ou **sistema** (
 | `AI_TOOL_INPUT_INVALID` | ai | IA chamou ferramenta com entrada inválida | sistema | 422 | runbooks/ia.md |
 | `USAGE_LIMIT_REACHED` | usage | Empresa atingiu o limite de tokens ou conversas | usuário | 429 | runbooks/limites.md |
 | `RATE_LIMITED` | shared | Excesso de requisições ou mensagens | usuário | 429 | — |
+| `NOT_FOUND` | shared | Rota ou recurso inexistente (fora do contexto de empresa) | usuário | 404 | — |
 | `INTERNAL_ERROR` | shared | Erro não previsto | sistema | 500 | runbooks/incidente.md |

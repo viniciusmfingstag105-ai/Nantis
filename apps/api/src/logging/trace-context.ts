@@ -5,6 +5,8 @@ export interface TraceContext {
   readonly traceId: string;
   /** Preenchido pela autenticação (próxima etapa). Até lá, sempre `null`. */
   companyId: string | null;
+  /** Preenchido pela autenticação (próxima etapa). Até lá, sempre `null`. */
+  userId?: string | null;
 }
 
 const storage = new AsyncLocalStorage<TraceContext>();
@@ -12,7 +14,8 @@ const storage = new AsyncLocalStorage<TraceContext>();
 /**
  * Executa `fn` com o contexto de correlação disponível para todo código assíncrono que ela disparar.
  *
- * Regras: é o único jeito de definir traceId/companyId; os logs leem daqui automaticamente.
+ * Regras: é o único jeito de definir traceId/companyId/userId; os logs leem daqui e esses valores
+ * vencem qualquer campo passado ao logger.
  * Segurança: o companyId daqui virá sempre do contexto autenticado, nunca do cliente (regra 1).
  *
  * @param context traceId e companyId da requisição

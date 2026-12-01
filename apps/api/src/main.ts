@@ -19,7 +19,7 @@ async function bootstrap(): Promise<void> {
   const logger = createLogger({ level: env.LOG_LEVEL });
   const app = await createApp(logger);
   await app.listen(env.PORT);
-  logger.info({ port: env.PORT, nodeEnv: env.NODE_ENV }, 'API no ar');
+  logger.info('app.started', { port: env.PORT });
 }
 
 await bootstrap();

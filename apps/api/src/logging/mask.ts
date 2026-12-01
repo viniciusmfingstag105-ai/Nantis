@@ -13,8 +13,10 @@ const PATTERNS: readonly [RegExp, (match: string, ...groups: string[]) => string
   [/\bBearer\s+[\w.~+/=-]+/gi, () => `Bearer ${REDACTED}`],
   [/\b(?:sk|pk|rk)[-_][\w-]{16,}/g, () => REDACTED],
   [/\bEAA[A-Za-z0-9]{20,}/g, () => REDACTED],
+  // Pares chave/valor em texto: `senha=x`, `token: x` e JSON embutido (`"phone":"+55 ..."`, vindo de %j).
+  // `authorization` fica de fora: o valor "Bearer ..." já foi tratado acima.
   [
-    /\b(pass(?:word)?|senha|secret|token|api[-_]?key)(\s*[=:]\s*)[^\s,;&]+/gi,
+    /\b(pass(?:word)?|senha|secret|token|api[-_]?key|cookie|cpf|phone|telefone|celular|e-?mail)(["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}"']+)/gi,
     (_m, key = '', separator = '') => `${key}${separator}${REDACTED}`,
   ],
   [/([\w.%+-])[\w.%+-]*@([\w-]+(?:\.[\w-]+)+)/g, (_m, first = '', domain = '') => `${first}***@${domain}`],

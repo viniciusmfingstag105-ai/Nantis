@@ -5,10 +5,11 @@ import type { ErrorCode } from '@nantis/shared';
 import { BadRequestException, Catch, NotFoundException } from '@nestjs/common';
 import type { ArgumentsHost, ExceptionFilter } from '@nestjs/common';
 import type { HttpAdapterHost } from '@nestjs/core';
-import type { Logger } from 'pino';
 
-import { getTraceContext } from '../logging/trace-context.js';
-import { getRequestTraceContext } from '../logging/trace.middleware.js';
+import type { AppLogger, LogFields } from '../logging/logger.js';
+import { getTraceContext, runWithTraceContext } from '../logging/trace-context.js';
+import type { TraceContext } from '../logging/trace-context.js';
+import { getRequestTraceContext, routePatternOf } from '../logging/trace.middleware.js';
 
 // SECURITY: códigos que indicam possível tentativa de acesso indevido; saem no log com securityEvent: true.
 const SECURITY_EVENT_CODES: ReadonlySet<ErrorCode> = new Set<ErrorCode>(['TENANT_MISMATCH']);
@@ -33,10 +34,11 @@ export function toAppError(exception: unknown): AppError {
 /**
  * Filtro global: toda exceção vira a resposta pública do catálogo de erros.
  *
- * Regras: responde `AppError.toPublic(traceId)` com o status HTTP do código; erros 5xx são
- * registrados como `error`, os demais como `warn`.
- * Segurança: stack, mensagem original e `details` vão só para o log (mascarados), nunca para a resposta.
- * TENANT_MISMATCH responde igual a NOT_FOUND, mas o log guarda o código real com `securityEvent: true`.
+ * Regras: responde `AppError.toPublic(traceId)` com o status HTTP do código. Erros 5xx são
+ * registrados como `error` (nome do erro e frames da stack), os demais como `warn`.
+ * Segurança: o log leva só método, padrão da rota (ou `unmatched`), código, status e os campos
+ * permitidos de `details`; nunca URL, query, corpo ou mensagem do erro. TENANT_MISMATCH responde
+ * igual a NOT_FOUND, mas o log guarda o código real com `securityEvent: true`.
  * Idempotência: não tem efeito além de responder e registrar.
  *
  * @see docs/errors.md
@@ -45,29 +47,33 @@ export function toAppError(exception: unknown): AppError {
 export class AllExceptionsFilter implements ExceptionFilter {
   constructor(
     private readonly httpAdapterHost: HttpAdapterHost,
-    private readonly logger: Logger,
+    private readonly logger: AppLogger,
   ) {}
 
   catch(exception: unknown, host: ArgumentsHost): void {
     const appError = toAppError(exception);
     const isHttp = host.getType() === 'http';
     const request = isHttp ? host.switchToHttp().getRequest<IncomingMessage>() : undefined;
-    const traceId =
-      (request && getRequestTraceContext(request)?.traceId) ?? getTraceContext()?.traceId ?? crypto.randomUUID();
+    // O contexto da requisição (WeakMap) vale mesmo quando o AsyncLocalStorage se perdeu (issue NAN-1).
+    const context: TraceContext = (request && getRequestTraceContext(request)) ??
+      getTraceContext() ?? { traceId: crypto.randomUUID(), companyId: null, userId: null };
 
-    const logPayload = {
-      traceId,
+    const fields: LogFields = {
+      // details é Record<string, unknown>; o AppLogger descarta em tempo de execução o que não for permitido.
+      ...(appError.details as LogFields | undefined),
       code: appError.code,
-      http: appError.http,
-      details: appError.details,
+      status: appError.http,
+      method: request?.method ?? null,
+      route: request ? routePatternOf(request) : null,
       ...(SECURITY_EVENT_CODES.has(appError.code) ? { securityEvent: true } : {}),
-      err: exception instanceof Error ? exception : { value: exception },
     };
-    if (appError.http >= 500) this.logger.error(logPayload, 'erro não tratado');
-    else this.logger.warn(logPayload, 'erro de aplicação');
+    runWithTraceContext(context, () => {
+      if (appError.http >= 500) this.logger.error('http.request.failed', exception, fields);
+      else this.logger.warn('http.request.failed', fields);
+    });
 
     if (!isHttp) return;
     const response: unknown = host.switchToHttp().getResponse();
-    this.httpAdapterHost.httpAdapter.reply(response, appError.toPublic(traceId), appError.http);
+    this.httpAdapterHost.httpAdapter.reply(response, appError.toPublic(context.traceId), appError.http);
   }
 }

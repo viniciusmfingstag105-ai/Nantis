@@ -29,7 +29,23 @@ export function createBaseConfig({ tsconfigRootDir }) {
         '@typescript-eslint/restrict-template-expressions': ['error', { allowNumber: true }],
         // Com emitDecoratorMetadata ligado, a regra ignora arquivos com decorators (injeção do Nest).
         '@typescript-eslint/consistent-type-imports': ['error', { fixStyle: 'separate-type-imports' }],
+        // Logs só pelo AppLogger (eventos fixos, campos permitidos, mascaramento). Ver AGENTS.md, regra 12.
+        'no-console': 'error',
+        'no-restricted-imports': [
+          'error',
+          {
+            paths: [
+              { name: 'pino', message: 'Use o AppLogger de src/logging/logger.ts; pino só dentro de src/logging.' },
+            ],
+            patterns: [{ group: ['pino/*'], message: 'Use o AppLogger de src/logging/logger.ts.' }],
+          },
+        ],
       },
+    },
+    {
+      // Única pasta que pode falar com o pino diretamente.
+      files: ['**/src/logging/**'],
+      rules: { 'no-restricted-imports': 'off' },
     },
     {
       files: ['**/*.mjs', '**/*.js'],

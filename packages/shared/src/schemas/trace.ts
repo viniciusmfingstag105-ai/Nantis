@@ -3,10 +3,11 @@ import { z } from 'zod';
 /**
  * Formato aceito para um traceId vindo de fora (cabeçalho `x-trace-id`).
  *
- * Segurança: só letras, dígitos, `-` e `_`, até 64 caracteres. Impede quebra de linha e
- * texto arbitrário entrando no log por um cabeçalho controlado pelo cliente.
+ * Segurança: só UUID ou hexadecimal de 16 a 32 caracteres (ex.: trace-id do W3C). Isso impede
+ * texto arbitrário no log e valores com cara de dado pessoal (CPF, telefone) ou de token, que
+ * seriam alterados pelo mascaramento e quebrariam a correlação com o cliente.
  */
-export const traceIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, 'traceId inválido');
+export const traceIdSchema = z.union([z.uuid(), z.string().regex(/^[0-9a-f]{16,32}$/i, 'traceId inválido')]);
 
 export type TraceId = z.infer<typeof traceIdSchema>;
 

@@ -2,11 +2,11 @@ import 'reflect-metadata';
 
 import type { INestApplication } from '@nestjs/common';
 import { HttpAdapterHost, NestFactory } from '@nestjs/core';
-import type { Logger } from 'pino';
+import type { AppLogger } from './logging/logger.js';
 
 import { AppModule } from './app.module.js';
 import { AllExceptionsFilter } from './errors/all-exceptions.filter.js';
-import { NestPinoLogger } from './logging/logger.js';
+import { NestLoggerAdapter } from './logging/logger.js';
 import { createTraceMiddleware } from './logging/trace.middleware.js';
 
 /**
@@ -14,13 +14,13 @@ import { createTraceMiddleware } from './logging/trace.middleware.js';
  *
  * Regras: usado pelo `main.ts` e pelos testes, para os dois rodarem exatamente a mesma montagem.
  *
- * @param logger logger pino da API
+ * @param logger logger da aplicação
  * @returns a aplicação pronta para `listen`
  */
-export async function createApp(logger: Logger): Promise<INestApplication> {
+export async function createApp(logger: AppLogger): Promise<INestApplication> {
   // As opções do Nest são declaradas como classe só com campos públicos; o literal é o uso documentado.
   // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment
-  const app = await NestFactory.create(AppModule, { logger: new NestPinoLogger(logger) });
+  const app = await NestFactory.create(AppModule, { logger: new NestLoggerAdapter(logger) });
   app.use(createTraceMiddleware(logger));
   app.useGlobalFilters(new AllExceptionsFilter(app.get(HttpAdapterHost), logger));
   app.enableShutdownHooks();

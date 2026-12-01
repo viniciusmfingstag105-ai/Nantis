@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { AllExceptionsFilter, toAppError } from '../src/errors/all-exceptions.filter.js';
 import { runWithTraceContext } from '../src/logging/trace-context.js';
-import { createMemoryLogger } from './helpers.js';
+import { CONTACT_ID, SLOT_ID, createMemoryLogger } from './helpers.js';
 
 function setup() {
   const reply = vi.fn<(response: unknown, body: unknown, status: number) => void>();
@@ -35,7 +35,7 @@ function setup() {
 describe('AllExceptionsFilter', () => {
   it('responde AppError com o corpo público e o status do catálogo', () => {
     const { reply, response, run, records } = setup();
-    run(new AppError('SCHED_SLOT_TAKEN', { slotId: 'slot-interno' }));
+    run(new AppError('SCHED_SLOT_TAKEN', { slotId: SLOT_ID }));
 
     expect(reply).toHaveBeenCalledWith(
       response,
@@ -44,9 +44,18 @@ describe('AllExceptionsFilter', () => {
     );
     expect(records()[0]).toMatchObject({
       level: 'warn',
+      event: 'http.request.failed',
       code: 'SCHED_SLOT_TAKEN',
-      details: { slotId: 'slot-interno' },
+      status: 409,
+      slotId: SLOT_ID,
     });
+  });
+
+  it('registra só os campos permitidos de details', () => {
+    const { run, records, lines } = setup();
+    run(new AppError('VALIDATION_FAILED', { contactId: CONTACT_ID, name: 'PessoaExemplo' }));
+    expect(records()[0]).toMatchObject({ contactId: CONTACT_ID, droppedFields: ['name'] });
+    expect(lines.join('')).not.toContain('PessoaExemplo');
   });
 
   it('transforma erro desconhecido em INTERNAL_ERROR sem vazar o detalhe na resposta', () => {
@@ -61,15 +70,15 @@ describe('AllExceptionsFilter', () => {
     expect(JSON.stringify(reply.mock.calls[0]?.[1])).not.toContain('driver');
 
     const log = records()[0];
-    expect(log).toMatchObject({ level: 'error', code: 'INTERNAL_ERROR', traceId: 'abcdef123456' });
-    expect(JSON.stringify(log)).toContain('falha interna do driver');
-    expect(JSON.stringify(log)).not.toContain('123.456.789-09');
-    expect(JSON.stringify(log)).not.toContain('xyz');
+    expect(log).toMatchObject({ level: 'error', code: 'INTERNAL_ERROR', errName: 'Error', traceId: 'abcdef123456' });
+    expect(log?.stack).toEqual(expect.arrayContaining([expect.stringMatching(/^at /)]));
+    // A mensagem de erro desconhecido não vai para o log, nem na stack.
+    expect(JSON.stringify(log)).not.toMatch(/driver|xyz|123\.456\.789-09/);
   });
 
   it('responde TENANT_MISMATCH de forma idêntica a NOT_FOUND, mas registra o evento de segurança', () => {
     const tenant = setup();
-    tenant.run(new AppError('TENANT_MISMATCH', { attemptedCompanyId: 'outra-empresa' }));
+    tenant.run(new AppError('TENANT_MISMATCH', { attemptedCompanyId: CONTACT_ID }));
     const notFound = setup();
     notFound.run(new AppError('NOT_FOUND'));
 

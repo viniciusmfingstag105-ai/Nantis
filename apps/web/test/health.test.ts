@@ -14,8 +14,10 @@ describe('GET /health (web)', () => {
   });
 
   it('reaproveita x-trace-id válido e descarta o inválido', async () => {
-    const valid = GET(new Request('http://localhost/health', { headers: { 'x-trace-id': 'web-1' } }));
-    expect(healthResponseSchema.parse(await valid.json()).traceId).toBe('web-1');
+    const valid = GET(
+      new Request('http://localhost/health', { headers: { 'x-trace-id': '0af7651916cd43dd8448eb211c80319c' } }),
+    );
+    expect(healthResponseSchema.parse(await valid.json()).traceId).toBe('0af7651916cd43dd8448eb211c80319c');
 
     const invalid = GET(new Request('http://localhost/health', { headers: { 'x-trace-id': '<script>' } }));
     expect(healthResponseSchema.parse(await invalid.json()).traceId).toMatch(/^[0-9a-f-]{36}$/);

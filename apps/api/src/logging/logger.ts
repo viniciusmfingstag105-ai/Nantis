@@ -4,46 +4,15 @@ import type { Logger } from 'pino';
 
 import { toKnownEvent } from './events.js';
 import type { LogEvent } from './events.js';
-import { CONTEXT_KEYS, createPinoLogger } from './pino.js';
+import { validOrOmit, validateFields } from './fields.js';
+import type { LogFields } from './fields.js';
+import { createPinoLogger } from './pino.js';
 import type { CreatePinoLoggerOptions } from './pino.js';
 
 export type { LogEvent } from './events.js';
+export type { LogFields } from './fields.js';
 
-/** Valores aceitos num campo de log: só primitivos. Objetos e arrays são descartados. */
-export type LogValue = string | number | boolean | null;
-
-/** Campos permitidos além de IDs. Nada de texto livre: mensagens, nomes e conteúdo ficam de fora. */
-const ALLOWED_FIELDS = [
-  'code',
-  'status',
-  'method',
-  'route',
-  'durationMs',
-  'count',
-  'attempt',
-  'port',
-  'securityEvent',
-  'context',
-] as const;
-
-type AllowedField = (typeof ALLOWED_FIELDS)[number];
-
-/**
- * Campos de um log: a lista permitida mais chaves terminadas em `Id` (contactId, conversationId...), cujo
- * valor precisa ser UUID ou hex de 16 a 64 com ao menos uma letra; números e textos só com dígitos são descartados.
- * traceId, companyId e userId são aceitos pelo tipo, mas sempre substituídos pelos do contexto.
- */
-export type LogFields = { readonly [K in AllowedField]?: LogValue } & { readonly [K: `${string}Id`]: LogValue };
-
-const ALLOWED: ReadonlySet<string> = new Set(ALLOWED_FIELDS);
-const ID_KEY = /^[a-z][A-Za-z0-9]*Id$/;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-// Exige ao menos uma letra a-f: sequências só de dígitos podem ser telefone, CPF ou outro dado pessoal.
-const HEX_ID = /^(?=[0-9a-f]*[a-f])[0-9a-f]{16,64}$/i;
-const CONTEXT: ReadonlySet<string> = new Set(CONTEXT_KEYS);
-const MAX_VALUE_LENGTH = 200;
-
-/** Logger da aplicação: eventos fixos e campos permitidos. É a única API de log fora de src/logging. */
+/** Logger da aplicação: eventos fixos e campos do registro. É a única API de log fora de src/logging. */
 export interface AppLogger {
   debug(event: LogEvent, fields?: LogFields): void;
   info(event: LogEvent, fields?: LogFields): void;
@@ -56,125 +25,133 @@ export interface AppLogger {
 export interface CreateLoggerOptions extends CreatePinoLoggerOptions {
   /** Para testes: reaproveitar uma instância pino já criada. */
   base?: Logger;
+  /**
+   * true: campo descartado lança `LogFieldError`, para o dev perceber na hora.
+   * Padrão: true só com NODE_ENV=test ou development; sem NODE_ENV (ou em produção), descarta em silêncio.
+   */
+  strict?: boolean;
+}
+
+/** Lançado no modo estrito quando um campo é descartado. Não carrega nome nem valor do campo. */
+export class LogFieldError extends Error {
+  constructor(event: LogEvent, droppedCount: number) {
+    super(`AppLogger: ${droppedCount} campo(s) fora do registro no evento '${event}'. Veja src/logging/fields.ts.`);
+    this.name = 'LogFieldError';
+  }
 }
 
 /**
  * Cria o logger da aplicação sobre o pino base.
  *
- * Regras: `event` é um nome do catálogo (events.ts); `fields` só aceita chaves permitidas e valores
- * primitivos; o resto é descartado e só o nome da chave vai para `droppedFields`. Sem interpolação.
- * Segurança: traceId, companyId e userId vêm sempre do contexto e vencem `fields`. Erros registram
- * só `errName`, `code` (se AppError) e os frames da stack, nunca a mensagem. O mascaramento do pino
- * base continua como última camada.
+ * Regras: `event` é um nome do catálogo (events.ts); cada campo passa pelo validador do registro
+ * (fields.ts). Campo descartado vira só `droppedCount` no modo produção e lança `LogFieldError` no
+ * modo estrito. Sem interpolação.
+ * Segurança: traceId, companyId e userId vêm sempre do contexto. Erros registram só `errName`
+ * validado, `code` (se AppError) e frames reais da stack, nunca a mensagem, o `name` livre, a
+ * `cause` nem propriedades do erro. O mascaramento do pino base continua como última camada.
  *
- * @param options nível mínimo, destino opcional ou instância base
+ * @param options nível mínimo, destino opcional, instância base e modo estrito
  * @returns o AppLogger
- * @see AGENTS.md (regras 9 e 11)
+ * @throws LogFieldError no modo estrito, quando algum campo é descartado
+ * @see docs/adr/0002-logging.md
  */
 export function createLogger(options: CreateLoggerOptions): AppLogger {
-  return wrap(options.base ?? createPinoLogger(options));
+  const strict = options.strict ?? ['test', 'development'].includes(process.env.NODE_ENV ?? '');
+  return wrap(options.base ?? createPinoLogger(options), strict);
 }
 
-function wrap(base: Logger): AppLogger {
-  const write = (level: 'debug' | 'info' | 'warn' | 'error' | 'fatal', event: string, extra: object): void => {
-    base[level]({ event: toKnownEvent(event), ...extra });
+type Level = 'debug' | 'info' | 'warn' | 'error' | 'fatal';
+
+function wrap(base: Logger, strict: boolean): AppLogger {
+  const validated = (event: LogEvent, fields: LogFields | undefined): Record<string, unknown> => {
+    const { accepted, droppedCount } = validateFields(fields);
+    if (droppedCount === 0) return accepted;
+    if (strict) throw new LogFieldError(event, droppedCount);
+    return { ...accepted, droppedCount };
+  };
+  const write = (level: Level, rawEvent: string, fields: LogFields | undefined, err?: { value: unknown }): void => {
+    const event = toKnownEvent(rawEvent);
+    const payload = validated(event, fields);
+    base[level]({ ...payload, ...(err ? describeError(err.value) : {}), event });
   };
   return {
     debug: (event, fields) => {
-      write('debug', event, sanitizeFields(fields));
+      write('debug', event, fields);
     },
     info: (event, fields) => {
-      write('info', event, sanitizeFields(fields));
+      write('info', event, fields);
     },
     warn: (event, fields) => {
-      write('warn', event, sanitizeFields(fields));
+      write('warn', event, fields);
     },
     error: (event, err, fields) => {
-      write('error', event, { ...sanitizeFields(fields), ...describeError(err) });
+      write('error', event, fields, { value: err });
     },
     fatal: (event, err, fields) => {
-      write('fatal', event, { ...sanitizeFields(fields), ...describeError(err) });
+      write('fatal', event, fields, { value: err });
     },
     child: (bindings) => {
-      // Bindings com chave proibida são descartadas aqui; o nome delas não vai para o filho.
-      const allowed = sanitizeFields(bindings);
-      delete allowed.droppedFields;
-      return wrap(base.child(allowed));
+      const { accepted, droppedCount } = validateFields(bindings);
+      if (droppedCount > 0 && strict) throw new LogFieldError('log.unknown_event', droppedCount);
+      return wrap(base.child(accepted), strict);
     },
   };
 }
 
-/**
- * Filtra os campos de um log pela lista permitida.
- *
- * Regras: aceita chaves de ALLOWED_FIELDS com valor primitivo (textos cortados em 200 caracteres) e
- * chaves terminadas em `Id` só com valor de formato de ID (`isIdValue`). Chaves de contexto, fora da
- * lista ou com valor fora do formato são descartadas e listadas (só o nome) em `droppedFields`.
- *
- * @param fields campos recebidos (podem vir de código não tipado)
- * @returns os campos aceitos, mais `droppedFields` quando algo foi descartado
- */
-export function sanitizeFields(fields: Readonly<Record<string, unknown>> | undefined): Record<string, unknown> {
-  if (fields === undefined) return {};
-  const out: Record<string, unknown> = {};
-  const dropped: string[] = [];
-  for (const [key, value] of Object.entries(fields)) {
-    const accepted = !CONTEXT.has(key) && (ALLOWED.has(key) ? isLogValue(value) : ID_KEY.test(key) && isIdValue(value));
-    if (!accepted) {
-      dropped.push(key);
-      continue;
-    }
-    out[key] = typeof value === 'string' ? value.slice(0, MAX_VALUE_LENGTH) : value;
-  }
-  if (dropped.length > 0) out.droppedFields = dropped;
-  return out;
-}
-
-function isLogValue(value: unknown): value is LogValue {
-  return value === null || ['string', 'number', 'boolean'].includes(typeof value);
-}
+const ERROR_NAME = /^[A-Z][A-Za-z]{0,40}(Error|Exception)$/;
+// Frame real do V8: "at [função ](caminho:linha:coluna)" com caminho file://, node:, / ou C:\.
+const STACK_FRAME = /^at (?:[^()]* \()?(?:file:\/\/|node:|\/|[A-Za-z]:\\)[^()]*:\d+:\d+\)?$/;
 
 /**
- * Confere se o valor de uma chave `...Id` tem formato de ID.
+ * Descreve um erro sem a mensagem e sem nada que o chamador controle livremente.
  *
- * Segurança: impede que uma chave com nome de ID carregue texto livre (ex.: `contactId: 'Maria Silva'`).
- *
- * @param value valor recebido
- * @returns true só para UUID ou hexadecimal de 16 a 64 caracteres com ao menos uma letra a-f
- */
-export function isIdValue(value: unknown): boolean {
-  // Números nunca: um telefone salvo como número passaria sem máscara (o mascaramento só olha texto).
-  return typeof value === 'string' && (UUID.test(value) || HEX_ID.test(value));
-}
-
-/**
- * Descreve um erro sem a mensagem.
- *
- * Segurança: a mensagem de um erro pode conter URL, query, nomes ou conteúdo de conversa; por isso
- * só saem o nome, o código do catálogo e as linhas `at ...` da stack (a primeira linha, com a
- * mensagem, é descartada).
+ * Regras:
+ * - `errName` só se `name` for texto no formato `XxxError`/`XxxException`; senão, `Error`.
+ * - Stack: remove o prefixo exato `${name}: ${message}` (ou só `${name}` com mensagem vazia) do
+ *   início de `err.stack`; se a stack não começar com ele, não registra stack nenhuma. Depois, mantém
+ *   só as linhas que são frames reais (`at` + caminho de arquivo + `:linha:coluna`).
+ * - `code` só para AppError, validado contra o catálogo.
+ * Segurança: nunca serializa `err.name`, `err.cause` nem propriedades do erro; getters que lançam
+ * resultam em `{ errName: 'Error' }`.
  *
  * @param err o que foi lançado
  * @returns `{ errName, code?, stack? }`
  */
-export function describeError(err: unknown): Record<string, unknown> {
-  if (!(err instanceof Error)) return { errName: typeof err };
-  const frames = (err.stack ?? '')
+export function describeError(err: unknown): { errName: string; code?: string; stack?: string[] } {
+  if (!(err instanceof Error)) return { errName: 'Error' };
+  try {
+    const name: unknown = err.name;
+    const message: unknown = err.message;
+    const stack: unknown = err.stack;
+    const code = err instanceof AppError ? validOrOmit('code', err.code) : undefined;
+    const frames = stackFrames(name, message, stack);
+    return {
+      errName: typeof name === 'string' && ERROR_NAME.test(name) ? name : 'Error',
+      ...(code === undefined ? {} : { code }),
+      ...(frames.length > 0 ? { stack: frames } : {}),
+    };
+  } catch {
+    return { errName: 'Error' };
+  }
+}
+
+function stackFrames(name: unknown, message: unknown, stack: unknown): string[] {
+  if (typeof stack !== 'string' || typeof message !== 'string') return [];
+  const header = message === '' ? String(name) : `${String(name)}: ${message}`;
+  if (!stack.startsWith(header)) return [];
+  return stack
+    .slice(header.length)
     .split('\n')
-    .filter((line) => /^\s+at\s/.test(line))
-    .map((line) => line.trim());
-  return {
-    errName: err.name,
-    ...(err instanceof AppError ? { code: err.code } : {}),
-    ...(frames.length > 0 ? { stack: frames } : {}),
-  };
+    .map((line) => line.trim())
+    .filter((line) => STACK_FRAME.test(line));
 }
 
 /**
  * Adapta o AppLogger para o `LoggerService` do Nest.
  *
  * Segurança: o texto das mensagens do Nest não é registrado (pode carregar mensagens de erro);
- * sai só o evento `nest.<nível>` e o contexto (nome da classe). Erros passam por `describeError`.
+ * sai só o evento `nest.<nível>` e o contexto, se for um nome conhecido (fields.ts). Erros passam
+ * por `describeError`.
  */
 export class NestLoggerAdapter implements LoggerService {
   constructor(private readonly logger: AppLogger) {}
@@ -204,8 +181,7 @@ export class NestLoggerAdapter implements LoggerService {
   }
 }
 
-// O Nest passa o "contexto" (nome da classe) como último parâmetro de texto.
+// O Nest passa o "contexto" (nome da classe) como último parâmetro; nome desconhecido é omitido.
 function contextOf(params: unknown[]): LogFields {
-  const last = params.at(-1);
-  return typeof last === 'string' ? { context: last } : {};
+  return { context: validOrOmit('context', params.at(-1)) };
 }

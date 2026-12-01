@@ -10,12 +10,19 @@ CPF vira vazamento de dado de saúde (LGPD), e um log com `traceId` ou `companyI
 investigação de incidentes e a auditoria entre empresas.
 
 A primeira versão do logger confiava só no mascaramento (expressões regulares sobre o objeto
-logado). A revisão da Etapa 0 mostrou quatro brechas nessa versão:
+logado). A primeira revisão da Etapa 0 mostrou quatro brechas nessa versão:
 
 - interpolação `%j`, `Error` como argumento e bindings de `child()` escapavam do mascaramento;
 - a mensagem de erros do Nest levava a query da URL (nomes, conteúdo) para o log;
 - o mascaramento alterava traceIds válidos e quebrava a correlação;
 - o payload sobrescrevia o `traceId` e o `companyId` do contexto.
+
+A segunda versão (lista de chaves permitidas) teve mais quatro brechas na segunda revisão:
+
+- campos permitidos aceitavam qualquer primitivo (`status: 'Paciente Maria Silva'`, `count: 11987654321`);
+- `droppedFields` copiava o nome da chave descartada, que também pode vir de dado externo;
+- uma mensagem de erro com várias linhas passava como frame da stack (`at Maria Silva: ...`);
+- `err.name` ia direto para `errName`, inclusive objetos com `toJSON`.
 
 ## Decisão
 
@@ -25,23 +32,67 @@ sobre o pino. As proteções vêm da estrutura da API; o mascaramento fica como 
 1. **Evento fixo, sem texto livre.** `log.info|warn|debug(event, fields?)` e
    `log.error|fatal(event, err, fields?)`. O `event` vem do catálogo `events.ts`; um nome fora dele
    vira `log.unknown_event`. Não há interpolação.
-2. **Lista permitida.** `fields` aceita só `code`, `status`, `method`, `route`, `durationMs`,
-   `count`, `attempt`, `port`, `securityEvent` e `context`, com valor primitivo (textos cortados em
-   200 caracteres). Também aceita chaves terminadas em `Id`, mas só com valor de ID. O resto é
-   descartado, e só o nome da chave vai para `droppedFields`. O `child()` segue a mesma regra.
+2. **Validador por campo.** Cada campo permitido tem o próprio validador Zod, todos num único
+   arquivo (`apps/api/src/logging/fields.ts`). Nenhum campo aceita "qualquer primitivo":
+
+   | Campo | Validador |
+   | --- | --- |
+   | `status` | enum de status HTTP conhecidos |
+   | `count`, `durationMs`, `attempt` | inteiro >= 0 com teto (100000, 600000 e 100) |
+   | `port` | inteiro de 1 a 65535 |
+   | `method` | enum de métodos HTTP |
+   | `route` | `/^\/[a-z0-9/:_-]{0,100}$/` ou `unmatched` |
+   | `context` | enum de nomes de classe conhecidos (Nest) |
+   | `code` | enum do catálogo de erros |
+   | `securityEvent` | só `true` |
+   | chaves de ID registradas (`ID_FIELDS`) | UUID ou hexadecimal com letra (abaixo) |
+   | `attemptedCompanyId` | UUID ou hexadecimal com letra; só no log do `TENANT_MISMATCH`, vindo de `details` |
+
+   Valor que falha no validador é descartado. No log fica só `droppedCount` (a quantidade), nunca o
+   nome da chave: nomes de propriedade também podem vir de dado externo. Com `NODE_ENV=test` ou
+   `development`, campo descartado lança `LogFieldError` (sem nome nem valor na mensagem), para o
+   dev perceber na hora. Em produção, só descarta. O `child()` segue a mesma regra. Código de
+   infraestrutura que loga dado de tempo de execução (middleware, filtro, adaptador do Nest) valida
+   antes com `validOrOmit`, para nunca lançar num caminho de erro ou num callback.
+
+   **Chaves de ID são registradas uma a uma** em `ID_FIELDS`: `companyId`, `userId`, `contactId`,
+   `conversationId`, `messageId`, `bookingId`, `slotId`, `unitId`, `professionalId`, `skillId`,
+   `skillVersionId`, `issueId` e `attemptedCompanyId`. O `attemptedCompanyId` é a empresa que o
+   usuário tentou acessar num `TENANT_MISMATCH`. Ele sai no log do evento de segurança, junto com
+   `securityEvent: true`, mas nunca na resposta, que continua idêntica à de `NOT_FOUND`. Não há
+   aceitação por padrão de nome: uma chave terminada em `Id` fora
+   do registro é descartada, mesmo com valor válido, porque uma chave montada a partir de dado externo
+   (ex.: `${nome}Id`) seria outro canal de vazamento. `companyId` e `userId` estão no registro para
+   documentar o formato, mas sempre vêm do contexto: passados em `fields`, são descartados.
 
    **IDs no log são sempre UUID ou hexadecimal com letra; contagens e números vão em campos da
-   lista permitida (ex.: `count`, `durationMs`).** Na prática, uma chave `...Id` aceita só UUID ou
+   lista permitida (ex.: `count`, `durationMs`).** Na prática, uma chave de ID aceita só UUID ou
    hexadecimal de 16 a 64 caracteres com ao menos uma letra a-f. Números e textos só com dígitos
    são descartados, porque um telefone ou CPF teria esse formato e, como número, nem passaria pelo
    mascaramento de texto.
+
+   **`NODE_ENV` é obrigatório e exato.** A API não sobe se `NODE_ENV` não for exatamente
+   `production`, `development` ou `test` (sem valor padrão; `prod`, `Production` e espaços extras são
+   recusados). A validação fica em `apps/api/src/config/env.ts`, com teste em
+   `apps/api/test/env.test.ts`. O `main.ts` passa `strict: NODE_ENV !== 'production'` ao logger a
+   partir do valor já validado. Quando o Dockerfile existir em `infra/`, `NODE_ENV=production` fica
+   fixo na imagem.
 3. **O contexto vence.** `traceId`, `companyId` e `userId` vêm sempre do AsyncLocalStorage, em duas
    camadas: o `AppLogger` descarta essas chaves de `fields`, e o pino base usa `mixinMergeStrategy`
    para o contexto vencer o payload. O parse da linha final fica com a última ocorrência de cada
    chave, que é a do contexto, então os bindings de `child()` também perdem.
-4. **Erro sem mensagem.** Erros registram `errName`, `code` (se for `AppError`) e só as linhas
-   `at ...` da stack. A mensagem pode conter URL, query, nomes ou conversa, por isso nunca vai para
-   o log. O filtro de exceções registra método e padrão da rota, nunca URL, query ou corpo.
+4. **Erro sem mensagem.** A mensagem pode conter URL, query, nomes ou conversa, por isso nunca vai
+   para o log. De um erro saem só:
+   - `errName`, se `name` for texto no formato `/^[A-Z][A-Za-z]{0,40}(Error|Exception)$/`; senão, `Error`;
+   - `code`, se for `AppError`, validado contra o catálogo;
+   - a stack, recortada em duas etapas. Primeiro, remove o prefixo exato `${name}: ${message}` do
+     início de `err.stack` (com mensagem vazia, o prefixo é só `${name}`); se a stack não começar com
+     ele, nenhuma stack é registrada. Depois, do resto, só ficam linhas que são frames reais: `at` +
+     caminho (`file://`, `node:`, `/` ou `C:\`) + `:linha:coluna`.
+
+   `err.name`, `err.cause` e as propriedades do erro nunca são serializados. O filtro de exceções
+   registra método e padrão da rota, nunca URL, query ou corpo. De `details` passam só as chaves de
+   ID registradas e com valor válido, e o resto é ignorado em silêncio.
 5. **Mascaramento como última camada.** O hook `streamWrite` do pino mascara a linha já serializada
    (telefone, e-mail, CPF, tokens, pares `senha=`/`"password":"..."` e campos com nome sensível).
    Os campos de contexto ficam de fora: já foram validados (o `traceId` só aceita UUID ou hex de 16
@@ -49,22 +100,43 @@ sobre o pino. As proteções vêm da estrutura da API; o mascaramento fica como 
 6. **Garantia pelo lint.** `pino` só pode ser importado dentro de `src/logging`, e `console.*` é
    proibido (ESLint).
 
+### Teste canário
+
+O teste `apps/api/test/logger.leaks.test.ts` injeta `CANARY = 'CANARIO_PRIVADO_X9'` por todos os
+caminhos públicos do logger e exige que o texto não apareça em nenhuma linha de saída, nem nas
+mensagens dos erros lançados no modo estrito. O teste roda nos dois modos (descarta e lança) e cobre:
+
+- valor de cada campo permitido e de uma chave de ID registrada;
+- nome de campo, inclusive `${CANARY}Id` com valor UUID válido (direto, em `child()` e em `details`);
+- `child()` e bindings encadeados;
+- `err.message` de uma e de várias linhas;
+- `err.name`, inclusive com `toJSON`;
+- `err.cause` e `AggregateError`;
+- valor lançado que não é `Error`;
+- `details` de `AppError`, pelo filtro de exceções;
+- mensagem e contexto do adaptador do Nest.
+
+**Todo caminho público novo do logger entra nesse teste.**
+
 ## Alternativas consideradas
 
 - **Só mascaramento por expressões regulares:** não detecta nomes nem texto de conversa, e cada
-  forma de chamada do pino abre uma brecha nova. Foi o que a revisão derrubou.
+  forma de chamada do pino abre uma brecha nova. Foi o que a primeira revisão derrubou.
 - **`redact` do pino por caminhos de campo:** cobre só caminhos conhecidos, não cobre texto livre
   nem interpolação.
 - **Lista bloqueada (descartar chaves proibidas):** falha aberta. Qualquer chave nova e não
   prevista vazaria; a lista permitida falha fechada.
+- **Lista de chaves com "qualquer primitivo" (segunda versão):** a chave era permitida, mas o valor
+  não era checado. `status: 'Paciente Maria Silva'` passava. Daí o validador por campo.
 
 ## Consequências
 
-- Logar um campo novo exige incluí-lo na lista permitida (ou usar uma chave `...Id` com UUID ou
-  hexadecimal com letra). Isso força a discussão "esse dado pode ir para o log?" no review.
+- Logar um campo novo, inclusive um ID novo, exige incluí-lo no registro (`fields.ts`) com
+  validador. Isso força a discussão "esse dado pode ir para o log?" no review.
 - IDs sequenciais (inteiros) não aparecem no log. Todas as tabelas usam UUID v7 como chave primária
   (AGENTS.md, regras inegociáveis), então os IDs do banco passam na regra sem exceção.
-- `droppedFields` mostra o que foi descartado sem expor o valor, o que ajuda a achar o uso errado.
+- `droppedCount` mostra que algo foi descartado sem expor nome nem valor. Em dev e nos testes, o
+  `LogFieldError` aponta o evento na hora; em produção, a contagem é o sinal.
 - Diagnosticar um erro desconhecido depende da stack e do `traceId`, não da mensagem. Para ver o
   detalhe, é preciso reproduzir o erro, já que o log não tem o conteúdo.
 - O texto das mensagens do próprio Nest também não vai para o log; sai só `nest.<nível>` com o
@@ -73,6 +145,11 @@ sobre o pino. As proteções vêm da estrutura da API; o mascaramento fica como 
   atual; medir quando o worker entrar.
 
 ### Riscos conhecidos
+
+- **`NODE_ENV=development` em produção por engano.** A validação recusa valores errados, mas não
+  detecta um `development` válido no ambiente errado. Nesse caso, um campo inválido em código de
+  aplicação lançaria erro no handler (o filtro, o middleware e o adaptador do Nest validam antes e
+  nunca lançam). Mitigação: `NODE_ENV=production` fixo na imagem Docker, quando ela existir em `infra/`.
 
 - **Padrão da rota depende do Express.** O `routePatternOf` lê `req.route.path`, que o Express
   preenche quando uma rota casa. É um detalhe interno da plataforma, não uma API do Nest. Se a API

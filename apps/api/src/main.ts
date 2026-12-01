@@ -15,8 +15,9 @@ function loadDotEnvForDev(): void {
 
 async function bootstrap(): Promise<void> {
   loadDotEnvForDev();
+  // Falha aqui (antes de subir) se NODE_ENV não for exatamente production, development ou test.
   const env = loadEnv(process.env);
-  const logger = createLogger({ level: env.LOG_LEVEL });
+  const logger = createLogger({ level: env.LOG_LEVEL, strict: env.NODE_ENV !== 'production' });
   const app = await createApp(logger);
   await app.listen(env.PORT);
   logger.info('app.started', { port: env.PORT });

@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { resolveTraceId } from '@nantis/shared';
 
+import { validOrOmit } from './fields.js';
 import type { AppLogger } from './logger.js';
 import { runWithTraceContext } from './trace-context.js';
 import type { TraceContext } from './trace-context.js';
@@ -68,11 +69,12 @@ export function createTraceMiddleware(logger: AppLogger) {
       response.on(
         'finish',
         AsyncLocalStorage.bind(() => {
+          // Dados de tempo de execução: valida antes, para o modo estrito nunca lançar dentro do 'finish'.
           logger.info('http.request.completed', {
-            method: request.method ?? null,
-            route: routePatternOf(request),
-            status: response.statusCode,
-            durationMs: Math.round(performance.now() - startedAt),
+            method: validOrOmit('method', request.method),
+            route: validOrOmit('route', routePatternOf(request)),
+            status: validOrOmit('status', response.statusCode),
+            durationMs: validOrOmit('durationMs', Math.round(performance.now() - startedAt)),
           });
         }),
       );

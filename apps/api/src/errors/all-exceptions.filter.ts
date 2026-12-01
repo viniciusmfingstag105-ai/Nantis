@@ -6,6 +6,7 @@ import { BadRequestException, Catch, NotFoundException } from '@nestjs/common';
 import type { ArgumentsHost, ExceptionFilter } from '@nestjs/common';
 import type { HttpAdapterHost } from '@nestjs/core';
 
+import { pickIdFields, validOrOmit } from '../logging/fields.js';
 import type { AppLogger, LogFields } from '../logging/logger.js';
 import { getTraceContext, runWithTraceContext } from '../logging/trace-context.js';
 import type { TraceContext } from '../logging/trace-context.js';
@@ -36,8 +37,9 @@ export function toAppError(exception: unknown): AppError {
  *
  * Regras: responde `AppError.toPublic(traceId)` com o status HTTP do código. Erros 5xx são
  * registrados como `error` (nome do erro e frames da stack), os demais como `warn`.
- * Segurança: o log leva só método, padrão da rota (ou `unmatched`), código, status e os campos
- * permitidos de `details`; nunca URL, query, corpo ou mensagem do erro. TENANT_MISMATCH responde
+ * Segurança: o log leva só método, padrão da rota (ou `unmatched`), código, status e as chaves
+ * `...Id` válidas de `details` (o resto é ignorado em silêncio); nunca URL, query, corpo ou mensagem
+ * do erro. Todo campo passa pelo validador antes, para o filtro nunca lançar. TENANT_MISMATCH responde
  * igual a NOT_FOUND, mas o log guarda o código real com `securityEvent: true`.
  * Idempotência: não tem efeito além de responder e registrar.
  *
@@ -58,14 +60,14 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const context: TraceContext = (request && getRequestTraceContext(request)) ??
       getTraceContext() ?? { traceId: crypto.randomUUID(), companyId: null, userId: null };
 
+    // O filtro nunca pode falhar: todo campo é validado antes (sem disparar o modo estrito do logger).
     const fields: LogFields = {
-      // details é Record<string, unknown>; o AppLogger descarta em tempo de execução o que não for permitido.
-      ...(appError.details as LogFields | undefined),
-      code: appError.code,
-      status: appError.http,
-      method: request?.method ?? null,
-      route: request ? routePatternOf(request) : null,
-      ...(SECURITY_EVENT_CODES.has(appError.code) ? { securityEvent: true } : {}),
+      ...pickIdFields(appError.details),
+      code: validOrOmit('code', appError.code),
+      status: validOrOmit('status', appError.http),
+      method: validOrOmit('method', request?.method),
+      route: request ? validOrOmit('route', routePatternOf(request)) : undefined,
+      securityEvent: SECURITY_EVENT_CODES.has(appError.code) ? true : undefined,
     };
     runWithTraceContext(context, () => {
       if (appError.http >= 500) this.logger.error('http.request.failed', exception, fields);

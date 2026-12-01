@@ -1,6 +1,7 @@
 import { AppError } from '@nantis/shared';
 import { describe, expect, it } from 'vitest';
 
+import { LogFieldError } from '../src/logging/logger.js';
 import type { LogEvent, LogFields } from '../src/logging/logger.js';
 import { runWithTraceContext } from '../src/logging/trace-context.js';
 import { CONTACT_ID, CONVERSATION_ID, createMemoryLogger } from './helpers.js';
@@ -31,8 +32,8 @@ describe('AppLogger', () => {
     expect(records()[0]).toMatchObject({ traceId: null, companyId: null, userId: null });
   });
 
-  it('aceita IDs e campos permitidos e descarta o resto, listando só o nome das chaves', () => {
-    const { logger, records, lines } = createMemoryLogger();
+  it('aceita IDs e campos permitidos e descarta o resto, contando só a quantidade', () => {
+    const { logger, records, lines } = createMemoryLogger({ strict: false });
     const fields = {
       contactId: CONTACT_ID,
       conversationId: CONVERSATION_ID,
@@ -47,24 +48,43 @@ describe('AppLogger', () => {
       contactId: CONTACT_ID,
       conversationId: CONVERSATION_ID,
       status: 200,
-      droppedFields: ['name', 'message', 'nested'],
+      droppedCount: 3,
     });
     expect(lines.join('')).not.toMatch(/PessoaExemplo|CONTEUDO_PRIVADO/);
   });
 
-  describe('chaves terminadas em Id só aceitam valor com formato de ID', () => {
+  describe('chaves de ID: só as registradas, só com valor de ID', () => {
+    it.each(['patientNameId', 'mariaSilvaId', 'appointmentId'])(
+      'chave %s fora do registro é descartada mesmo com UUID',
+      (key) => {
+        const { logger, records, lines } = createMemoryLogger({ strict: false });
+        logger.info('http.request.completed', { [key]: CONTACT_ID });
+        expect(records()[0]).toMatchObject({ droppedCount: 1 });
+        expect(lines.join('')).not.toContain(key);
+      },
+    );
+
+    it.each(['bookingId', 'unitId', 'professionalId', 'skillId', 'skillVersionId', 'issueId', 'messageId'])(
+      'chave registrada %s aceita UUID',
+      (key) => {
+        const { logger, records } = createMemoryLogger();
+        logger.info('http.request.completed', { [key]: CONTACT_ID });
+        expect(records()[0]).toMatchObject({ [key]: CONTACT_ID });
+      },
+    );
+
     it('contactId com UUID passa', () => {
       const { logger, records } = createMemoryLogger();
       logger.info('http.request.completed', { contactId: CONTACT_ID });
       expect(records()[0]).toMatchObject({ contactId: CONTACT_ID });
-      expect(records()[0]).not.toHaveProperty('droppedFields');
+      expect(records()[0]).not.toHaveProperty('droppedCount');
     });
 
-    it('contactId com "Maria Silva" é descartado e só o nome da chave vai para droppedFields', () => {
-      const { logger, records, lines } = createMemoryLogger();
+    it('contactId com "Maria Silva" é descartado e só entra na contagem droppedCount', () => {
+      const { logger, records, lines } = createMemoryLogger({ strict: false });
       logger.info('http.request.completed', { contactId: 'Maria Silva' });
       expect(records()[0]).not.toHaveProperty('contactId');
-      expect(records()[0]).toMatchObject({ droppedFields: ['contactId'] });
+      expect(records()[0]).toMatchObject({ droppedCount: 1 });
       expect(lines.join('')).not.toContain('Maria Silva');
     });
 
@@ -78,23 +98,23 @@ describe('AppLogger', () => {
     );
 
     it('slotId numérico é descartado', () => {
-      const { logger, records } = createMemoryLogger();
+      const { logger, records } = createMemoryLogger({ strict: false });
       logger.info('http.request.completed', { slotId: 42 as unknown as string });
       expect(records()[0]).not.toHaveProperty('slotId');
-      expect(records()[0]).toMatchObject({ droppedFields: ['slotId'] });
+      expect(records()[0]).toMatchObject({ droppedCount: 1 });
     });
 
     it.each([11987654321, '11987654321'])('"11987654321" é descartado (número e texto): %j', (value) => {
-      const { logger, records, lines } = createMemoryLogger();
+      const { logger, records, lines } = createMemoryLogger({ strict: false });
       logger.info('http.request.completed', { contactId: value as string });
-      expect(records()[0]).toMatchObject({ droppedFields: ['contactId'] });
+      expect(records()[0]).toMatchObject({ droppedCount: 1 });
       expect(lines.join('')).not.toContain('11987654321');
     });
 
     it('"987654321" é descartado', () => {
-      const { logger, records, lines } = createMemoryLogger();
+      const { logger, records, lines } = createMemoryLogger({ strict: false });
       logger.info('http.request.completed', { contactId: '987654321' });
-      expect(records()[0]).toMatchObject({ droppedFields: ['contactId'] });
+      expect(records()[0]).toMatchObject({ droppedCount: 1 });
       expect(lines.join('')).not.toContain('987654321');
     });
 
@@ -110,28 +130,28 @@ describe('AppLogger', () => {
       true,
       null,
     ])('descarta valor fora do formato: %j', (value) => {
-      const { logger, records } = createMemoryLogger();
+      const { logger, records } = createMemoryLogger({ strict: false });
       logger.info('http.request.completed', { conversationId: value as string });
       expect(records()[0]).not.toHaveProperty('conversationId');
-      expect(records()[0]).toMatchObject({ droppedFields: ['conversationId'] });
+      expect(records()[0]).toMatchObject({ droppedCount: 1 });
     });
   });
 
   it('traceId, companyId e userId do contexto vencem os campos passados', () => {
-    const { logger, records } = createMemoryLogger();
+    const { logger, records } = createMemoryLogger({ strict: false });
     runWithTraceContext({ traceId: 'real-trace', companyId: 'real-company', userId: 'real-user' }, () => {
-      logger.info('app.started', { traceId: 'fake', companyId: 'fake', userId: 'fake' });
+      logger.info('app.started', { traceId: 'fake', companyId: 'fake', userId: 'fake' } as unknown as LogFields);
     });
     expect(records()[0]).toMatchObject({
       traceId: 'real-trace',
       companyId: 'real-company',
       userId: 'real-user',
-      droppedFields: ['traceId', 'companyId', 'userId'],
+      droppedCount: 3,
     });
   });
 
   it('child() só aceita chaves permitidas e o contexto continua vencendo', () => {
-    const { logger, records, lines } = createMemoryLogger();
+    const { logger, records, lines } = createMemoryLogger({ strict: false });
     const bindings = { conversationId: CONVERSATION_ID, phone, password, traceId: 'fake' } as unknown as LogFields;
     runWithTraceContext({ traceId: 'real-trace', companyId: null }, () => {
       logger.child(bindings).info('app.started');
@@ -157,6 +177,42 @@ describe('AppLogger', () => {
     const { logger, records } = createMemoryLogger();
     logger.info('texto livre qualquer' as LogEvent);
     expect(records()[0]).toMatchObject({ event: 'log.unknown_event' });
+  });
+
+  it('em NODE_ENV=test o modo estrito é o padrão: campo descartado lança LogFieldError', () => {
+    expect(process.env.NODE_ENV).toBe('test');
+    const { logger, lines } = createMemoryLogger();
+    expect(() => {
+      logger.info('app.started', { count: -1 });
+    }).toThrow(LogFieldError);
+    expect(lines).toHaveLength(0);
+  });
+
+  it('valida cada campo pelo próprio validador', () => {
+    const { logger, records } = createMemoryLogger({ strict: false });
+    logger.info('http.request.completed', {
+      method: 'GET',
+      route: '/contacts/:id',
+      status: 200,
+      durationMs: 12,
+      code: 'NOT_FOUND',
+      context: 'RoutesResolver',
+    });
+    expect(records()[0]).not.toHaveProperty('droppedCount');
+
+    const invalid: Record<string, unknown>[] = [
+      { method: 'PROPFIND' },
+      { route: '/Contatos/Maria' },
+      { status: 299 },
+      { durationMs: 600_001 },
+      { count: 100_001 },
+      { attempt: 1.5 },
+      { code: 'NAO_EXISTE' },
+      { context: 'Paciente' },
+      { securityEvent: false },
+    ];
+    for (const fields of invalid) logger.info('app.started', fields);
+    for (const record of records().slice(1)) expect(record).toMatchObject({ droppedCount: 1 });
   });
 });
 

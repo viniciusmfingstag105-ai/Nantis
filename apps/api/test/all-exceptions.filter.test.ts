@@ -54,7 +54,10 @@ describe('AllExceptionsFilter', () => {
   it('registra só os campos permitidos de details', () => {
     const { run, records, lines } = setup();
     run(new AppError('VALIDATION_FAILED', { contactId: CONTACT_ID, name: 'PessoaExemplo' }));
-    expect(records()[0]).toMatchObject({ contactId: CONTACT_ID, droppedFields: ['name'] });
+    // details: só chaves ...Id válidas; o resto é ignorado em silêncio (o filtro nunca pode lançar).
+    expect(records()[0]).toMatchObject({ contactId: CONTACT_ID });
+    expect(records()[0]).not.toHaveProperty('name');
+    expect(records()[0]).not.toHaveProperty('droppedCount');
     expect(lines.join('')).not.toContain('PessoaExemplo');
   });
 
@@ -90,6 +93,33 @@ describe('AllExceptionsFilter', () => {
     );
     expect(tenant.records()[0]).toMatchObject({ level: 'warn', code: 'TENANT_MISMATCH', securityEvent: true });
     expect(notFound.records()[0]).not.toHaveProperty('securityEvent');
+  });
+
+  it('registra attemptedCompanyId no log do TENANT_MISMATCH, junto com securityEvent, mas não na resposta', () => {
+    const attemptedCompanyId = '0192f0c4-5b7e-7a3c-9d2e-4f6a8b1c3d5e';
+    const { reply, run, records } = setup();
+    run(new AppError('TENANT_MISMATCH', { attemptedCompanyId }));
+
+    expect(records()[0]).toMatchObject({
+      level: 'warn',
+      event: 'http.request.failed',
+      code: 'TENANT_MISMATCH',
+      securityEvent: true,
+      attemptedCompanyId,
+    });
+    expect(records()[0]).not.toHaveProperty('droppedCount');
+    // A resposta continua idêntica à de NOT_FOUND: o ID tentado nunca vai para o cliente.
+    expect(JSON.stringify(reply.mock.calls[0])).not.toContain(attemptedCompanyId);
+  });
+
+  it('descarta attemptedCompanyId fora do formato de ID, sem derrubar o filtro', () => {
+    const { reply, run, records, lines } = setup();
+    run(new AppError('TENANT_MISMATCH', { attemptedCompanyId: 'Clinica Maria Silva' }));
+
+    expect(reply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ error: 'NOT_FOUND' }), 404);
+    expect(records()[0]).toMatchObject({ code: 'TENANT_MISMATCH', securityEvent: true });
+    expect(records()[0]).not.toHaveProperty('attemptedCompanyId');
+    expect(lines.join('')).not.toContain('Maria Silva');
   });
 
   it('trata valores lançados que não são Error', () => {

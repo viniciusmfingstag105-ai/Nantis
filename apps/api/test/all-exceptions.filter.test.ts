@@ -1,4 +1,5 @@
-import type { IncomingMessage } from 'node:http';
+import { IncomingMessage } from 'node:http';
+import { Socket } from 'node:net';
 
 import { AppError } from '@nantis/shared';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
@@ -11,7 +12,7 @@ import { runWithTraceContext } from '../src/logging/trace-context.js';
 import { createMemoryLogger } from './helpers.js';
 
 function setup() {
-  const reply = vi.fn();
+  const reply = vi.fn<(response: unknown, body: unknown, status: number) => void>();
   const adapterHost = { httpAdapter: { reply } } as unknown as HttpAdapterHost;
   const memory = createMemoryLogger();
   const filter = new AllExceptionsFilter(adapterHost, memory.logger);
@@ -19,7 +20,7 @@ function setup() {
   const host = {
     getType: () => 'http',
     switchToHttp: () => ({
-      getRequest: () => ({}) as IncomingMessage,
+      getRequest: () => new IncomingMessage(new Socket()),
       getResponse: () => response,
     }),
   } as unknown as ArgumentsHost;
@@ -41,7 +42,11 @@ describe('AllExceptionsFilter', () => {
       { error: 'SCHED_SLOT_TAKEN', message: 'Este horário acabou de ser ocupado.', ref: 'abcdef' },
       409,
     );
-    expect(records()[0]).toMatchObject({ level: 'warn', code: 'SCHED_SLOT_TAKEN', details: { slotId: 'slot-interno' } });
+    expect(records()[0]).toMatchObject({
+      level: 'warn',
+      code: 'SCHED_SLOT_TAKEN',
+      details: { slotId: 'slot-interno' },
+    });
   });
 
   it('transforma erro desconhecido em INTERNAL_ERROR sem vazar o detalhe na resposta', () => {
@@ -53,14 +58,29 @@ describe('AllExceptionsFilter', () => {
       { error: 'INTERNAL_ERROR', message: 'Erro inesperado.', ref: 'abcdef' },
       500,
     );
-    const [publicBody] = reply.mock.calls[0]?.slice(1) ?? [];
-    expect(JSON.stringify(publicBody)).not.toContain('driver');
+    expect(JSON.stringify(reply.mock.calls[0]?.[1])).not.toContain('driver');
 
     const log = records()[0];
     expect(log).toMatchObject({ level: 'error', code: 'INTERNAL_ERROR', traceId: 'abcdef123456' });
     expect(JSON.stringify(log)).toContain('falha interna do driver');
     expect(JSON.stringify(log)).not.toContain('123.456.789-09');
     expect(JSON.stringify(log)).not.toContain('xyz');
+  });
+
+  it('responde TENANT_MISMATCH de forma idêntica a NOT_FOUND, mas registra o evento de segurança', () => {
+    const tenant = setup();
+    tenant.run(new AppError('TENANT_MISMATCH', { attemptedCompanyId: 'outra-empresa' }));
+    const notFound = setup();
+    notFound.run(new AppError('NOT_FOUND'));
+
+    expect(tenant.reply.mock.calls[0]?.slice(1)).toEqual(notFound.reply.mock.calls[0]?.slice(1));
+    expect(tenant.reply).toHaveBeenCalledWith(
+      tenant.response,
+      { error: 'NOT_FOUND', message: 'Recurso não encontrado.', ref: 'abcdef' },
+      404,
+    );
+    expect(tenant.records()[0]).toMatchObject({ level: 'warn', code: 'TENANT_MISMATCH', securityEvent: true });
+    expect(notFound.records()[0]).not.toHaveProperty('securityEvent');
   });
 
   it('trata valores lançados que não são Error', () => {

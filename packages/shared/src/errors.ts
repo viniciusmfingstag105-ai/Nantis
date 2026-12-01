@@ -10,8 +10,9 @@
 export const ErrorCodes = {
   AUTH_UNAUTHENTICATED: { http: 401, origin: 'user', message: 'Sessão expirada. Entre novamente.' },
   AUTH_FORBIDDEN: { http: 403, origin: 'user', message: 'Você não tem permissão para esta ação.' },
-  // SECURITY: responde 404 de propósito para não revelar que o recurso existe em outra empresa.
-  TENANT_MISMATCH: { http: 404, origin: 'system', message: 'Registro não encontrado.' },
+  // SECURITY: a resposta pública é idêntica à de NOT_FOUND (status, código e mensagem), para não
+  // revelar que o recurso existe em outra empresa. O código real fica só no log (securityEvent).
+  TENANT_MISMATCH: { http: 404, origin: 'system', message: 'Registro não encontrado.', publicAs: 'NOT_FOUND' },
   VALIDATION_FAILED: { http: 422, origin: 'user', message: 'Dados inválidos.' },
   WA_INVALID_SIGNATURE: { http: 401, origin: 'system', message: 'Requisição não autorizada.' },
   WA_SEND_FAILED: { http: 502, origin: 'system', message: 'Não foi possível enviar a mensagem.' },
@@ -52,8 +53,15 @@ export class AppError extends Error {
     this.details = details;
   }
 
-  /** Corpo público da resposta: mensagem, código e referência para o suporte. */
+  /**
+   * Corpo público da resposta: mensagem, código e referência para o suporte.
+   *
+   * Segurança: códigos com `publicAs` no catálogo (ex.: TENANT_MISMATCH) respondem com o código e a
+   * mensagem do código público, para a resposta não revelar o motivo real.
+   */
   toPublic(traceId: string) {
-    return { error: this.code, message: this.message, ref: traceId.slice(0, 6) };
+    const definition = ErrorCodes[this.code];
+    const publicCode: ErrorCode = 'publicAs' in definition ? definition.publicAs : this.code;
+    return { error: publicCode, message: ErrorCodes[publicCode].message, ref: traceId.slice(0, 6) };
   }
 }

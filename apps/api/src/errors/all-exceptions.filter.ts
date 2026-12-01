@@ -1,6 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 
 import { AppError } from '@nantis/shared';
+import type { ErrorCode } from '@nantis/shared';
 import { BadRequestException, Catch, NotFoundException } from '@nestjs/common';
 import type { ArgumentsHost, ExceptionFilter } from '@nestjs/common';
 import type { HttpAdapterHost } from '@nestjs/core';
@@ -8,6 +9,9 @@ import type { Logger } from 'pino';
 
 import { getTraceContext } from '../logging/trace-context.js';
 import { getRequestTraceContext } from '../logging/trace.middleware.js';
+
+// SECURITY: códigos que indicam possível tentativa de acesso indevido; saem no log com securityEvent: true.
+const SECURITY_EVENT_CODES: ReadonlySet<ErrorCode> = new Set<ErrorCode>(['TENANT_MISMATCH']);
 
 /**
  * Converte qualquer exceção em um `AppError` do catálogo.
@@ -32,6 +36,7 @@ export function toAppError(exception: unknown): AppError {
  * Regras: responde `AppError.toPublic(traceId)` com o status HTTP do código; erros 5xx são
  * registrados como `error`, os demais como `warn`.
  * Segurança: stack, mensagem original e `details` vão só para o log (mascarados), nunca para a resposta.
+ * TENANT_MISMATCH responde igual a NOT_FOUND, mas o log guarda o código real com `securityEvent: true`.
  * Idempotência: não tem efeito além de responder e registrar.
  *
  * @see docs/errors.md
@@ -55,6 +60,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
       code: appError.code,
       http: appError.http,
       details: appError.details,
+      ...(SECURITY_EVENT_CODES.has(appError.code) ? { securityEvent: true } : {}),
       err: exception instanceof Error ? exception : { value: exception },
     };
     if (appError.http >= 500) this.logger.error(logPayload, 'erro não tratado');

@@ -33,10 +33,12 @@ const found = [];
 for (const file of walk(ROOT)) {
   const rel = relative(ROOT, file).replaceAll('\\', '/');
   if (SELF.has(rel)) continue;
-  readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
-    const m = line.match(TAG);
-    if (m) found.push({ tag: m[1], issue: m[3] ?? null, text: m[4].trim(), file: rel, line: i + 1 });
-  });
+  readFileSync(file, 'utf8')
+    .split('\n')
+    .forEach((line, i) => {
+      const m = line.match(TAG);
+      if (m) found.push({ tag: m[1], issue: m[3] ?? null, text: m[4].trim(), file: rel, line: i + 1 });
+    });
 }
 
 const mode = process.argv[2] ?? 'check';
@@ -56,7 +58,8 @@ if (mode === 'check') {
     const items = found.filter((f) => f.tag === tag);
     if (!items.length) continue;
     md += `\n## ${tag} (${items.length})\n\n| Arquivo | Issue | Nota |\n| --- | --- | --- |\n`;
-    for (const it of items) md += `| \`${it.file}:${it.line}\` | ${it.issue ?? '—'} | ${it.text.replaceAll('|', '\\|')} |\n`;
+    for (const it of items)
+      md += `| \`${it.file}:${it.line}\` | ${it.issue ?? '—'} | ${it.text.replaceAll('|', '\\|')} |\n`;
   }
   writeFileSync(join(ROOT, 'docs/markers-report.md'), md);
   console.log(`Relatório salvo em docs/markers-report.md (${found.length} marcas).`);

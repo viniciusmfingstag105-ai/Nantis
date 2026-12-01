@@ -18,6 +18,8 @@ import { createTraceMiddleware } from './logging/trace.middleware.js';
  * @returns a aplicação pronta para `listen`
  */
 export async function createApp(logger: Logger): Promise<INestApplication> {
+  // As opções do Nest são declaradas como classe só com campos públicos; o literal é o uso documentado.
+  // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment
   const app = await NestFactory.create(AppModule, { logger: new NestPinoLogger(logger) });
   app.use(createTraceMiddleware(logger));
   app.useGlobalFilters(new AllExceptionsFilter(app.get(HttpAdapterHost), logger));

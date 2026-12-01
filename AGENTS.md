@@ -41,6 +41,7 @@ Leia `docs/adr/` antes de mudar a arquitetura.
 8. Ferramentas da IA: esquema estrito, escopo do contato atual, sem acesso direto ao banco. A IA nunca calcula preço.
 9. Logs em JSON (pino) com `traceId` e `companyId`; mascarar telefone, e-mail, CPF e tokens.
 10. Nada de API não oficial do WhatsApp (Evolution, Baileys e similares).
+11. Logs nunca recebem texto de mensagens, nomes de pessoas ou conteúdo de conversas; apenas IDs (contactId, conversationId, companyId).
 
 ## Como trabalhar
 

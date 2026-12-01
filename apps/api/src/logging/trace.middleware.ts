@@ -42,6 +42,11 @@ export function createTraceMiddleware(logger: Logger) {
     response.setHeader(TRACE_HEADER, context.traceId);
 
     const startedAt = performance.now();
+    // TODO(NAN-1): rotas POST/PUT podem perder o contexto do traceId. O parser de corpo do Express
+    // lê o stream em callbacks de evento, fora do AsyncLocalStorage aberto aqui, e os logs dentro do
+    // handler sairiam com traceId null. O filtro de exceções já usa o WeakMap acima como reserva.
+    // Etapa 3: criar a primeira rota POST com um teste que exige o traceId no log do handler e, se
+    // falhar, abrir o contexto depois do parser (ou reabri-lo num interceptor do Nest).
     runWithTraceContext(context, () => {
       response.on(
         'finish',

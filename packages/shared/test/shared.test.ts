@@ -32,4 +32,11 @@ describe('AppError', () => {
       ref: 'abcdef',
     });
   });
+
+  it('responde TENANT_MISMATCH exatamente como NOT_FOUND (status, código e mensagem)', () => {
+    const tenant = new AppError('TENANT_MISMATCH');
+    const notFound = new AppError('NOT_FOUND');
+    expect(tenant.http).toBe(notFound.http);
+    expect(tenant.toPublic('abcdef123456')).toEqual(notFound.toPublic('abcdef123456'));
+  });
 });

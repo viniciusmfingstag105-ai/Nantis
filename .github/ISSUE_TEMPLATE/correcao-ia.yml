@@ -7,7 +7,7 @@ body:
     id: skill
     attributes:
       label: Skill e versão
-      description: Ex.: triagem-faq@1.4.0
+      description: "Ex.: triagem-faq@1.4.0"
     validations:
       required: true
   - type: input

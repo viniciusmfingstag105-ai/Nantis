@@ -11,7 +11,7 @@ Origem: **usuário** (entrada inválida, ação não permitida) ou **sistema** (
 | --- | --- | --- | --- | --- | --- |
 | `AUTH_UNAUTHENTICATED` | auth | Sessão ausente ou expirada | usuário | 401 | — |
 | `AUTH_FORBIDDEN` | auth | Papel sem permissão para a ação | usuário | 403 | — |
-| `TENANT_MISMATCH` | companies | Tentativa de acessar dados de outra empresa | sistema | 404 | runbooks/incidente.md |
+| `TENANT_MISMATCH` | companies | Tentativa de acessar dados de outra empresa (responde como `NOT_FOUND`, veja abaixo) | sistema | 404 | runbooks/incidente.md |
 | `VALIDATION_FAILED` | shared | Entrada fora do esquema Zod | usuário | 422 | — |
 | `WA_INVALID_SIGNATURE` | whatsapp | App secret errado ou requisição falsa | sistema | 401 | runbooks/whatsapp.md |
 | `WA_SEND_FAILED` | whatsapp | Meta recusou ou falhou no envio | sistema | 502 | runbooks/whatsapp.md |
@@ -27,5 +27,20 @@ Origem: **usuário** (entrada inválida, ação não permitida) ou **sistema** (
 | `AI_TOOL_INPUT_INVALID` | ai | IA chamou ferramenta com entrada inválida | sistema | 422 | runbooks/ia.md |
 | `USAGE_LIMIT_REACHED` | usage | Empresa atingiu o limite de tokens ou conversas | usuário | 429 | runbooks/limites.md |
 | `RATE_LIMITED` | shared | Excesso de requisições ou mensagens | usuário | 429 | — |
-| `NOT_FOUND` | shared | Rota ou recurso inexistente (fora do contexto de empresa) | usuário | 404 | — |
+| `NOT_FOUND` | shared | Rota ou recurso inexistente | usuário | 404 | — |
 | `INTERNAL_ERROR` | shared | Erro não previsto | sistema | 500 | runbooks/incidente.md |
+
+## Códigos que não aparecem na resposta pública
+
+Alguns códigos revelariam informação só por aparecerem na resposta. Para eles, o catálogo
+(`packages/shared/src/errors.ts`) define `publicAs`, e `AppError.toPublic` responde com o status,
+o código e a mensagem do código público.
+
+| Código real (log) | Resposta pública | Por quê |
+| --- | --- | --- |
+| `TENANT_MISMATCH` | `NOT_FOUND`: 404, `Recurso não encontrado.` | Não revelar que o registro existe em outra empresa |
+
+- A resposta de `TENANT_MISMATCH` é **idêntica** à de `NOT_FOUND`. Isso é coberto por testes em
+  `packages/shared` e `apps/api`.
+- O log registra o código real (`code: "TENANT_MISMATCH"`), com nível `warn` e `securityEvent: true`.
+  Para investigar, filtre os logs por `securityEvent` e siga o `traceId` (veja `runbooks/incidente.md`).

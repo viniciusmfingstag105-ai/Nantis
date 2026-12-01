@@ -1,0 +1,49 @@
+name: Correção da IA
+description: A IA respondeu ou agiu de forma errada
+title: "[ia] "
+labels: ["ia", "correcao-ia", "triagem"]
+body:
+  - type: input
+    id: skill
+    attributes:
+      label: Skill e versão
+      description: Ex.: triagem-faq@1.4.0
+    validations:
+      required: true
+  - type: input
+    id: trace
+    attributes:
+      label: traceId da conversa
+    validations:
+      required: true
+  - type: dropdown
+    id: tipo
+    attributes:
+      label: Tipo de erro
+      options:
+        - Informação errada (preço, horário, procedimento)
+        - Não entendeu o pedido
+        - Deveria ter passado para humano
+        - Passou para humano sem necessidade
+        - Tom ou linguagem inadequados
+        - Ação errada (reserva, CRM, orçamento)
+        - Possível manipulação / injeção de prompt
+    validations:
+      required: true
+  - type: textarea
+    id: resposta
+    attributes:
+      label: O que a IA respondeu ou fez
+      description: Remova dados pessoais do paciente antes de colar.
+    validations:
+      required: true
+  - type: textarea
+    id: correta
+    attributes:
+      label: Resposta ou ação correta
+    validations:
+      required: true
+  - type: textarea
+    id: frequencia
+    attributes:
+      label: Quantas vezes aconteceu / em quais empresas

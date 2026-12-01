@@ -1,0 +1,38 @@
+name: Segurança
+description: Vulnerabilidade, vazamento ou suspeita de incidente
+title: "[seguranca] "
+labels: ["seguranca", "S1", "triagem"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Se houver dado pessoal exposto, siga docs/runbooks/incidente.md agora.**
+        A clínica afetada deve ser avisada em até 24 horas após a confirmação.
+        Não cole segredos, tokens ou dados de pacientes nesta issue.
+  - type: dropdown
+    id: tipo
+    attributes:
+      label: Tipo
+      options:
+        - Acesso a dados de outra empresa
+        - Segredo ou chave exposta
+        - Falha de autenticação ou permissão
+        - Webhook ou integração explorável
+        - Manipulação da IA com efeito real
+        - Outro
+    validations:
+      required: true
+  - type: textarea
+    id: descricao
+    attributes:
+      label: O que foi encontrado
+    validations:
+      required: true
+  - type: textarea
+    id: impacto
+    attributes:
+      label: Impacto estimado (empresas, dados, titulares)
+  - type: textarea
+    id: contencao
+    attributes:
+      label: Contenção já feita (chaves revogadas, sessões, skill pausada)

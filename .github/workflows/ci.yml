@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  segredos:
+    name: Varredura de segredos
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  qualidade:
+    name: Lint, tipos, testes e marcas
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check:markers
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      # Quando o banco de teste existir, adicione aqui:
+      # - run: pnpm test:isolation   # teste de isolamento entre empresas (bloqueante)
+      # - run: pnpm test:ai-adversarial  # suíte adversarial das skills (bloqueante)
+      - run: pnpm audit --audit-level=high

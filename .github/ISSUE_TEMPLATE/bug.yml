@@ -1,0 +1,55 @@
+name: Bug
+description: Algo não funciona como deveria
+title: "[bug] "
+labels: ["bug", "triagem"]
+body:
+  - type: dropdown
+    id: severidade
+    attributes:
+      label: Severidade
+      options:
+        - S1 — Crítico (dados de outra empresa, atendimento parado)
+        - S2 — Alto (reserva errada, preço errado)
+        - S3 — Médio (relatório errado, tela quebrada)
+        - S4 — Baixo (texto, ajuste visual)
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Área
+      options: [whatsapp, agenda, ia, crm, painel, cobranca, infra, outro]
+    validations:
+      required: true
+  - type: input
+    id: trace
+    attributes:
+      label: traceId / ref do erro
+      description: A referência mostrada na tela ou no log (ex.: 8f3a2c)
+  - type: input
+    id: codigo
+    attributes:
+      label: Código do erro
+      description: Ex.: SCHED_SLOT_TAKEN
+  - type: input
+    id: empresa
+    attributes:
+      label: Empresa afetada (ID, nunca nome de paciente)
+  - type: textarea
+    id: passos
+    attributes:
+      label: Passos para reproduzir
+    validations:
+      required: true
+  - type: textarea
+    id: esperado
+    attributes:
+      label: O que era esperado
+    validations:
+      required: true
+  - type: textarea
+    id: aconteceu
+    attributes:
+      label: O que aconteceu
+    validations:
+      required: true

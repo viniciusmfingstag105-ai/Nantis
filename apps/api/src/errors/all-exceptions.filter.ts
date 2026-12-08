@@ -58,7 +58,9 @@ export class AllExceptionsFilter implements ExceptionFilter {
    *
    * Regras: responde `AppError.toPublic(traceId)` com o status do código (TENANT_MISMATCH responde
    * como NOT_FOUND). 5xx registra `error` com nome do erro e frames; o resto, `warn`. Se qualquer
-   * passo falhar, cai no fallback: registra `http.filter.failed` e responde INTERNAL_ERROR (500).
+   * passo falhar, cai no fallback: registra `http.filter.failed` dentro do contexto de correlação
+   * da requisição (WeakMap ou AsyncLocalStorage; se ainda não lido, tenta de novo) e responde
+   * INTERNAL_ERROR (500) com o mesmo traceId.
    * Segurança: o log leva só método, padrão da rota, código, status, `securityEvent` e as chaves de
    * ID válidas de `details`, lidas por descritor (sem executar getters). Nunca URL, query, corpo ou
    * mensagem do erro. Todo campo é validado antes, para o modo estrito do logger não lançar aqui.
@@ -73,13 +75,12 @@ export class AllExceptionsFilter implements ExceptionFilter {
    * @see docs/adr/0002-logging.md
    */
   catch(exception: unknown, host: ArgumentsHost): void {
-    let traceId: string | undefined;
+    let context: TraceContext | undefined;
     try {
-      const context = this.contextOf(host);
-      traceId = context.traceId;
+      context = this.contextOf(host);
       this.handle(exception, host, context);
     } catch (failure) {
-      this.fallback(failure, host, traceId);
+      this.fallback(failure, host, context);
     }
   }
 
@@ -90,6 +91,15 @@ export class AllExceptionsFilter implements ExceptionFilter {
       (request && getRequestTraceContext(request)) ??
       getTraceContext() ?? { traceId: crypto.randomUUID(), companyId: null, userId: null }
     );
+  }
+
+  // contextOf protegido: se até ler o contexto falhar, abre um contexto novo.
+  private contextOrNew(host: ArgumentsHost): TraceContext {
+    try {
+      return this.contextOf(host);
+    } catch {
+      return { traceId: crypto.randomUUID(), companyId: null, userId: null };
+    }
   }
 
   private handle(exception: unknown, host: ArgumentsHost, context: TraceContext): void {
@@ -116,19 +126,22 @@ export class AllExceptionsFilter implements ExceptionFilter {
     this.httpAdapterHost.httpAdapter.reply(response, appError.toPublic(context.traceId), appError.http);
   }
 
-  // Último recurso: cada passo isolado, para o filtro nunca lançar.
-  private fallback(failure: unknown, host: ArgumentsHost, traceId: string | undefined): void {
+  // Último recurso: cada passo isolado, para o filtro nunca lançar. Log e resposta usam o mesmo
+  // contexto (o da requisição, se houver), para o `ref` da resposta achar a linha do log.
+  private fallback(failure: unknown, host: ArgumentsHost, known: TraceContext | undefined): void {
     const fallbackError = new AppError('INTERNAL_ERROR');
-    const ref = traceId ?? crypto.randomUUID();
+    const context = known ?? this.contextOrNew(host);
     try {
-      this.logger.error('http.filter.failed', failure, { code: 'INTERNAL_ERROR', status: 500 });
+      runWithTraceContext(context, () => {
+        this.logger.error('http.filter.failed', failure, { code: 'INTERNAL_ERROR', status: 500 });
+      });
     } catch {
       // Sem log possível: segue para tentar responder.
     }
     try {
       if (host.getType() !== 'http') return;
       const response: unknown = host.switchToHttp().getResponse();
-      this.httpAdapterHost.httpAdapter.reply(response, fallbackError.toPublic(ref), fallbackError.http);
+      this.httpAdapterHost.httpAdapter.reply(response, fallbackError.toPublic(context.traceId), fallbackError.http);
     } catch {
       // Resposta já enviada ou conexão perdida: nada mais a fazer sem lançar.
     }

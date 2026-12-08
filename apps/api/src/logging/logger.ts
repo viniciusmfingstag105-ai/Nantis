@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { isAbsolute, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -112,6 +113,11 @@ const LOCATION = /^(.+):(\d{1,7}):(\d{1,7})$/;
 const NODE_INTERNAL = /^node:[a-z0-9_/.-]{1,120}$/i;
 const RELATIVE_PATH = /^[A-Za-z0-9_.@+-]{1,120}(?:\/[A-Za-z0-9_.@+-]{1,120}){0,40}$/;
 const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/])/;
+// Teto de frames por erro: suficiente para diagnóstico, sem linhas enormes no log.
+const MAX_FRAMES = 15;
+// Cache de "o arquivo existe?" por caminho absoluto, para não ir ao disco a cada erro.
+const MAX_CACHED_PATHS = 500;
+const fileExistsCache = new Map<string, boolean>();
 
 /**
  * Descreve um erro sem a mensagem e sem nada que o chamador controle livremente.
@@ -121,11 +127,13 @@ const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/])/;
  * - Stack: remove o prefixo exato `${name}: ${message}` (ou só `${name}` com mensagem vazia) do
  *   início de `err.stack`; se a stack não começar com ele, não registra stack nenhuma. Depois, cada
  *   frame vira só `caminho:linha:coluna`, com caminho relativo à raiz do projeto (ou `node:...`).
- *   Frame sem local de arquivo, fora da raiz ou com caractere fora do formato é descartado.
+ *   Frame sem local de arquivo, fora da raiz, de arquivo que não existe no disco ou com caractere
+ *   fora do formato é descartado. No máximo 15 frames.
  * - `code` só para AppError, validado contra o catálogo.
  * Segurança: nunca serializa `err.name`, `err.cause`, propriedades do erro nem o nome da função
  * dos frames (pode vir de dado externo, ex.: chave computada); getters que lançam resultam em
- * `{ errName: 'Error' }`. O caminho relativo também não expõe o diretório da máquina.
+ * `{ errName: 'Error' }`. O caminho relativo também não expõe o diretório da máquina. Só entra
+ * caminho de arquivo que existe: um caminho inventado pode carregar conteúdo privado no nome.
  *
  * @param err o que foi lançado
  * @returns `{ errName, code?, stack? }`
@@ -156,7 +164,8 @@ function stackFrames(name: unknown, message: unknown, stack: unknown): string[] 
     .slice(header.length)
     .split('\n')
     .map((line) => normalizeFrame(line.trim()))
-    .filter((frame) => frame !== undefined);
+    .filter((frame) => frame !== undefined)
+    .slice(0, MAX_FRAMES);
 }
 
 /** Converte uma linha `at ...` do V8 em `caminho/relativo:linha:coluna`, sem o nome da função. */
@@ -180,8 +189,28 @@ function relativeToRoot(file: string): string | undefined {
   }
   if (!ABSOLUTE_PATH.test(absolute)) return undefined;
   const path = relative(PROJECT_ROOT, absolute).replaceAll('\\', '/');
-  if (path.startsWith('..') || isAbsolute(path)) return undefined;
-  return RELATIVE_PATH.test(path) ? path : undefined;
+  if (path.startsWith('..') || isAbsolute(path) || !RELATIVE_PATH.test(path)) return undefined;
+  return fileExists(absolute) ? path : undefined;
+}
+
+// SECURITY: só caminho de arquivo real vai para o log; `err.stack` pode ser reescrita com um caminho
+// inventado que carrega dado privado no nome do arquivo.
+function fileExists(absolute: string): boolean {
+  const cached = fileExistsCache.get(absolute);
+  if (cached !== undefined) return cached;
+  let exists: boolean;
+  try {
+    exists = existsSync(absolute);
+  } catch {
+    exists = false;
+  }
+  // Cache limitado: quando cheio, sai a entrada mais antiga (o Map guarda a ordem de inserção).
+  if (fileExistsCache.size >= MAX_CACHED_PATHS) {
+    const oldest = fileExistsCache.keys().next().value;
+    if (oldest !== undefined) fileExistsCache.delete(oldest);
+  }
+  fileExistsCache.set(absolute, exists);
+  return exists;
 }
 
 /**

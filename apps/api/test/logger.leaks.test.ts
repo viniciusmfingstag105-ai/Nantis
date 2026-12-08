@@ -1,5 +1,7 @@
 import { IncomingMessage } from 'node:http';
+import type { ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
+import { fileURLToPath } from 'node:url';
 
 import { AppError, ErrorCodes } from '@nantis/shared';
 import type { ArgumentsHost } from '@nestjs/common';
@@ -10,6 +12,7 @@ import { AllExceptionsFilter } from '../src/errors/all-exceptions.filter.js';
 import { NestLoggerAdapter, describeError } from '../src/logging/logger.js';
 import type { AppLogger, LogFields } from '../src/logging/logger.js';
 import { runWithTraceContext } from '../src/logging/trace-context.js';
+import { createTraceMiddleware } from '../src/logging/trace.middleware.js';
 import { createMemoryLogger } from './helpers.js';
 
 /** Simula código não tipado (dado externo): o tipo LogFields não protege em tempo de execução. */
@@ -97,6 +100,29 @@ function throwingGetter(key: string, text: string): Record<string, unknown> {
       throw new Error(text);
     },
   });
+}
+
+// Caminho absoluto dentro do monorepo, com o canário no nome, de um arquivo que não existe.
+const MISSING_FILE = fileURLToPath(new URL('../src/CANARIO_PRIVADO_X9.ts', import.meta.url));
+// Arquivo real (este teste), para provar que frames legítimos continuam passando.
+const THIS_FILE = fileURLToPath(import.meta.url);
+
+/** Erro com stack forjada: frames apontando para os arquivos dados. */
+function errorWithFrames(...files: string[]): Error {
+  const error = new Error('safe');
+  error.stack = ['Error: safe', ...files.map((file, index) => `    at handler (${file}:${index + 1}:2)`)].join('\n');
+  return error;
+}
+
+/** AppError cujo getter de `http` lança o erro dado: força o fallback do filtro. */
+function appErrorWithThrowingHttp(thrown: Error): AppError {
+  const error = new AppError('VALIDATION_FAILED');
+  Object.defineProperty(error, 'http', {
+    get() {
+      throw thrown;
+    },
+  });
+  return error;
 }
 
 /** `details` como Proxy que lança em qualquer operação. */
@@ -204,6 +230,53 @@ describe.each([
     expect(lines.join('')).not.toContain(CANARY);
   });
 
+  it('frame com arquivo inexistente dentro do monorepo é descartado; frames reais continuam', () => {
+    const { logger, lines, records } = createMemoryLogger({ strict });
+    logger.error('http.request.failed', errorWithFrames(MISSING_FILE, THIS_FILE));
+
+    expect(lines.join('')).not.toContain(CANARY);
+    expect(records()[0]?.stack).toEqual([expect.stringMatching(/^apps\/api\/test\/logger\.leaks\.test\.ts:2:2$/)]);
+  });
+
+  it('frame com arquivo inexistente também não sai por http.filter.failed', () => {
+    const { reply, run, lines, records } = setupFilter();
+    run(appErrorWithThrowingHttp(errorWithFrames(MISSING_FILE)));
+
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(records().find((r) => r.event === 'http.filter.failed')).toBeDefined();
+    expect(lines.join('')).not.toContain(CANARY);
+  });
+
+  it('no máximo 15 frames são registrados', () => {
+    const { logger, records } = createMemoryLogger({ strict });
+    logger.error('http.request.failed', errorWithFrames(...Array.from({ length: 40 }, () => THIS_FILE)));
+    expect(records()[0]?.stack).toHaveLength(15);
+  });
+
+  it('fallback fora do AsyncLocalStorage usa o contexto da requisição (WeakMap): mesmo traceId da resposta', () => {
+    const memory = createMemoryLogger({ strict });
+    const reply = vi.fn<(response: unknown, body: unknown, status: number) => void>();
+    const filter = new AllExceptionsFilter({ httpAdapter: { reply } } as unknown as HttpAdapterHost, memory.logger);
+    const request = new IncomingMessage(new Socket());
+    request.headers['x-trace-id'] = 'abcdef1234567890';
+    const fakeResponse = { setHeader: () => undefined, on: () => undefined } as unknown as ServerResponse;
+    // O middleware guarda o contexto da requisição; o filtro roda depois, fora do contexto assíncrono.
+    createTraceMiddleware(memory.logger)(request, fakeResponse, () => undefined);
+    const host = {
+      getType: () => 'http',
+      switchToHttp: () => ({ getRequest: () => request, getResponse: () => ({}) }),
+    } as unknown as ArgumentsHost;
+
+    filter.catch(appErrorWithThrowingHttp(new Error(CANARY)), host);
+
+    expect(reply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ ref: 'abcdef' }), 500);
+    expect(memory.records().find((r) => r.event === 'http.filter.failed')).toMatchObject({
+      traceId: 'abcdef1234567890',
+      code: 'INTERNAL_ERROR',
+    });
+    expect(memory.lines.join('')).not.toContain(CANARY);
+  });
+
   it('route com caminho real é descartado', () => {
     const { logger, lines, records } = createMemoryLogger({ strict });
     const thrown = attempt(() => {
@@ -292,6 +365,10 @@ describe('teste canário: o conteúdo privado não sai por nenhum caminho públi
     run(() => {
       logger.error('http.request.failed', errorFromFunctionNamed(`x (/app/${CANARY}.js:1:1)`));
     });
+    // Frame com arquivo inexistente dentro do monorepo (canário no nome do arquivo).
+    run(() => {
+      logger.error('http.request.failed', errorWithFrames(MISSING_FILE));
+    });
     // route com caminho real (minúsculas, dentro do formato de caractere de rota).
     run(() => {
       logger.info('app.started', { route: `/patients/${CANARY.toLowerCase()}` });
@@ -320,6 +397,24 @@ describe('teste canário: o conteúdo privado não sai por nenhum caminho públi
         filter.catch(new AppError('VALIDATION_FAILED', details), host);
       });
     }
+    // Fallback do filtro (http.filter.failed): stack com arquivo inexistente e contexto vindo do WeakMap.
+    const traced = new IncomingMessage(new Socket());
+    traced.headers['x-trace-id'] = 'abcdef1234567890';
+    createTraceMiddleware(logger)(
+      traced,
+      { setHeader: () => undefined, on: () => undefined } as unknown as ServerResponse,
+      () => undefined,
+    );
+    const tracedHost = {
+      getType: () => 'http',
+      switchToHttp: () => ({ getRequest: () => traced, getResponse: () => ({}) }),
+    } as unknown as ArgumentsHost;
+    run(() => {
+      filter.catch(appErrorWithThrowingHttp(errorWithFrames(MISSING_FILE)), tracedHost);
+    });
+    run(() => {
+      filter.catch(appErrorWithThrowingHttp(new Error(CANARY)), tracedHost);
+    });
     // Adaptador do Nest: mensagem e contexto.
     const nest = new NestLoggerAdapter(logger);
     run(() => {

@@ -33,6 +33,14 @@ A revisão final da Etapa 0 achou mais três:
 - `route` aceitava qualquer texto no formato de caractere de rota, então
   `route: '/patients/maria_silva'` saía inteiro no log.
 
+A revisão seguinte achou mais duas:
+
+- `err.stack` pode ser reescrita: um frame com caminho inventado dentro do monorepo
+  (`apps/api/src/<texto>.ts:1:2`) passava, porque o caminho tinha só caracteres permitidos;
+- o fallback do filtro registrava `http.filter.failed` fora do contexto de correlação: quando o
+  AsyncLocalStorage se perdia, a linha saía com `traceId: null`, enquanto a resposta levava o `ref`
+  do contexto da requisição.
+
 ## Decisão
 
 O código de aplicação loga só pelo `AppLogger` (`apps/api/src/logging/logger.ts`), uma API restrita
@@ -109,6 +117,10 @@ sobre o pino. As proteções vêm da estrutura da API; o mascaramento fica como 
      **O nome da função nunca é registrado**, porque pode vir de dado externo (chave computada).
      Frame sem arquivo (`<anonymous>`, `eval`), fora da raiz ou com caractere fora de
      `[A-Za-z0-9_.@+-/]` é descartado. O caminho relativo também não expõe o diretório da máquina.
+     **Só entra caminho de arquivo que existe no disco** (`existsSync`), porque `err.stack` pode ser
+     reescrita com um caminho inventado que carrega dado no nome. O resultado fica num cache por
+     caminho absoluto (`Map`, até 500 entradas; cheio, sai a mais antiga). **No máximo 15 frames**
+     por erro.
 
    `err.name`, `err.cause` e as propriedades do erro nunca são serializados. O filtro de exceções
    registra método e padrão da rota, nunca URL, query ou corpo.
@@ -120,7 +132,11 @@ sobre o pino. As proteções vêm da estrutura da API; o mascaramento fica como 
 
    **O `catch()` do filtro nunca lança.** O corpo inteiro fica num `try`; qualquer falha cai num
    fallback que registra `http.filter.failed` (só `errName` e frames, como qualquer erro) e responde
-   `INTERNAL_ERROR` (500) com o `traceId` já obtido. Cada passo do fallback tem o próprio `try`.
+   `INTERNAL_ERROR` (500). Cada passo do fallback tem o próprio `try`. **O fallback usa o contexto
+   inteiro da requisição**: guarda o `TraceContext` já obtido (WeakMap da requisição ou
+   AsyncLocalStorage) e registra dentro de `runWithTraceContext(context, ...)`, para a linha de log
+   ter o mesmo `traceId` do `ref` da resposta. Se o contexto ainda não tinha sido lido, tenta ler de
+   novo em `try/catch`; se falhar, abre um contexto novo.
 5. **Mascaramento como última camada.** O hook `streamWrite` do pino mascara a linha já serializada
    (telefone, e-mail, CPF, tokens, pares `senha=`/`"password":"..."` e campos com nome sensível).
    Os campos de contexto ficam de fora: já foram validados (o `traceId` só aceita UUID ou hex de 16
@@ -142,6 +158,9 @@ linha de saída, nem nas mensagens dos erros lançados no modo estrito. O teste 
 - `err.cause` e `AggregateError`;
 - valor lançado que não é `Error`;
 - nome de função num frame real da stack, inclusive com parênteses e caminho falso no nome;
+- frame com arquivo inexistente dentro do monorepo (`apps/api/src/CANARIO_PRIVADO_X9.ts`), direto e
+  por `http.filter.failed`;
+- fallback do filtro fora do AsyncLocalStorage, com o contexto vindo do WeakMap da requisição;
 - `route` com caminho real (`/patients/canario_privado_x9`);
 - `details` de `AppError`, pelo filtro de exceções, inclusive getter que lança (em chave qualquer e
   em chave de ID) e Proxy que lança em toda operação;

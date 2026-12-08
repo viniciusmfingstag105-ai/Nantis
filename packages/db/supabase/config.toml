@@ -1,0 +1,8 @@
+# Configuração do Supabase CLI para este pacote (use --workdir packages/db).
+# Usado no CI (`supabase db start`) e em desenvolvimento local, se houver Docker.
+# Nenhum segredo aqui: senhas e chaves ficam no painel do Supabase e no .env (nunca commitado).
+project_id = "nantis"
+
+[db]
+port = 54322
+major_version = 17

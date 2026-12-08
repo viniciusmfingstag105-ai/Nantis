@@ -74,7 +74,11 @@ describe('AllExceptionsFilter', () => {
 
     const log = records()[0];
     expect(log).toMatchObject({ level: 'error', code: 'INTERNAL_ERROR', errName: 'Error', traceId: 'abcdef123456' });
-    expect(log?.stack).toEqual(expect.arrayContaining([expect.stringMatching(/^at /)]));
+    // Frames como caminho relativo à raiz:linha:coluna, sem "at" nem nome de função.
+    expect(log?.stack).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^apps\/api\/test\/all-exceptions\.filter\.test\.ts:\d+:\d+$/)]),
+    );
+    for (const frame of log?.stack as string[]) expect(frame).not.toMatch(/^at |[ ()]/);
     // A mensagem de erro desconhecido não vai para o log, nem na stack.
     expect(JSON.stringify(log)).not.toMatch(/driver|xyz|123\.456\.789-09/);
   });

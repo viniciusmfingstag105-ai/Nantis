@@ -6,7 +6,7 @@ import { BadRequestException, Catch, NotFoundException } from '@nestjs/common';
 import type { ArgumentsHost, ExceptionFilter } from '@nestjs/common';
 import type { HttpAdapterHost } from '@nestjs/core';
 
-import { pickIdFields, validOrOmit } from '../logging/fields.js';
+import { ownDataValue, pickIdFields, validOrOmit } from '../logging/fields.js';
 import type { AppLogger, LogFields } from '../logging/logger.js';
 import { getTraceContext, runWithTraceContext } from '../logging/trace-context.js';
 import type { TraceContext } from '../logging/trace-context.js';
@@ -38,9 +38,10 @@ export function toAppError(exception: unknown): AppError {
  * Regras: responde `AppError.toPublic(traceId)` com o status HTTP do código. Erros 5xx são
  * registrados como `error` (nome do erro e frames da stack), os demais como `warn`.
  * Segurança: o log leva só método, padrão da rota (ou `unmatched`), código, status e as chaves
- * `...Id` válidas de `details` (o resto é ignorado em silêncio); nunca URL, query, corpo ou mensagem
- * do erro. Todo campo passa pelo validador antes, para o filtro nunca lançar. TENANT_MISMATCH responde
- * igual a NOT_FOUND, mas o log guarda o código real com `securityEvent: true`.
+ * de ID_FIELDS válidas de `details`, lidas por descritor sem executar getters (o resto nem é lido);
+ * nunca URL, query, corpo ou mensagem do erro. TENANT_MISMATCH responde igual a NOT_FOUND, mas o log
+ * guarda o código real com `securityEvent: true`. `catch()` nunca lança: falha interna vira
+ * INTERNAL_ERROR.
  * Idempotência: não tem efeito além de responder e registrar.
  *
  * @see docs/errors.md
@@ -52,17 +53,53 @@ export class AllExceptionsFilter implements ExceptionFilter {
     private readonly logger: AppLogger,
   ) {}
 
+  /**
+   * Responde e registra a exceção; nunca lança.
+   *
+   * Regras: responde `AppError.toPublic(traceId)` com o status do código (TENANT_MISMATCH responde
+   * como NOT_FOUND). 5xx registra `error` com nome do erro e frames; o resto, `warn`. Se qualquer
+   * passo falhar, cai no fallback: registra `http.filter.failed` e responde INTERNAL_ERROR (500).
+   * Segurança: o log leva só método, padrão da rota, código, status, `securityEvent` e as chaves de
+   * ID válidas de `details`, lidas por descritor (sem executar getters). Nunca URL, query, corpo ou
+   * mensagem do erro. Todo campo é validado antes, para o modo estrito do logger não lançar aqui.
+   * Idempotência: só responde e registra; chamado duas vezes, gera duas linhas de log e tenta
+   * responder de novo (o adaptador HTTP recusa a segunda resposta, e o fallback engole a falha).
+   *
+   * @param exception o que foi lançado (qualquer valor)
+   * @param host contexto do Nest; só `http` recebe resposta
+   * @returns nada; a resposta sai pelo adaptador HTTP
+   * @throws nunca: toda falha interna vira o fallback INTERNAL_ERROR
+   * @see docs/errors.md
+   * @see docs/adr/0002-logging.md
+   */
   catch(exception: unknown, host: ArgumentsHost): void {
+    let traceId: string | undefined;
+    try {
+      const context = this.contextOf(host);
+      traceId = context.traceId;
+      this.handle(exception, host, context);
+    } catch (failure) {
+      this.fallback(failure, host, traceId);
+    }
+  }
+
+  private contextOf(host: ArgumentsHost): TraceContext {
+    const request = host.getType() === 'http' ? host.switchToHttp().getRequest<IncomingMessage>() : undefined;
+    // O contexto da requisição (WeakMap) vale mesmo quando o AsyncLocalStorage se perdeu (issue NAN-1).
+    return (
+      (request && getRequestTraceContext(request)) ??
+      getTraceContext() ?? { traceId: crypto.randomUUID(), companyId: null, userId: null }
+    );
+  }
+
+  private handle(exception: unknown, host: ArgumentsHost, context: TraceContext): void {
     const appError = toAppError(exception);
     const isHttp = host.getType() === 'http';
     const request = isHttp ? host.switchToHttp().getRequest<IncomingMessage>() : undefined;
-    // O contexto da requisição (WeakMap) vale mesmo quando o AsyncLocalStorage se perdeu (issue NAN-1).
-    const context: TraceContext = (request && getRequestTraceContext(request)) ??
-      getTraceContext() ?? { traceId: crypto.randomUUID(), companyId: null, userId: null };
 
-    // O filtro nunca pode falhar: todo campo é validado antes (sem disparar o modo estrito do logger).
+    // Todo campo é validado antes (sem disparar o modo estrito do logger).
     const fields: LogFields = {
-      ...pickIdFields(appError.details),
+      ...pickIdFields(safeDetails(appError)),
       code: validOrOmit('code', appError.code),
       status: validOrOmit('status', appError.http),
       method: validOrOmit('method', request?.method),
@@ -77,5 +114,32 @@ export class AllExceptionsFilter implements ExceptionFilter {
     if (!isHttp) return;
     const response: unknown = host.switchToHttp().getResponse();
     this.httpAdapterHost.httpAdapter.reply(response, appError.toPublic(context.traceId), appError.http);
+  }
+
+  // Último recurso: cada passo isolado, para o filtro nunca lançar.
+  private fallback(failure: unknown, host: ArgumentsHost, traceId: string | undefined): void {
+    const fallbackError = new AppError('INTERNAL_ERROR');
+    const ref = traceId ?? crypto.randomUUID();
+    try {
+      this.logger.error('http.filter.failed', failure, { code: 'INTERNAL_ERROR', status: 500 });
+    } catch {
+      // Sem log possível: segue para tentar responder.
+    }
+    try {
+      if (host.getType() !== 'http') return;
+      const response: unknown = host.switchToHttp().getResponse();
+      this.httpAdapterHost.httpAdapter.reply(response, fallbackError.toPublic(ref), fallbackError.http);
+    } catch {
+      // Resposta já enviada ou conexão perdida: nada mais a fazer sem lançar.
+    }
+  }
+}
+
+/** `details` do AppError lido por descritor (sem getter); `undefined` se a leitura falhar. */
+function safeDetails(appError: AppError): unknown {
+  try {
+    return ownDataValue(appError, 'details');
+  } catch {
+    return undefined;
   }
 }

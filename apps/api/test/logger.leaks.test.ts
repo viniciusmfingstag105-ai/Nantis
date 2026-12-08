@@ -1,14 +1,15 @@
 import { IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
 
-import { AppError } from '@nantis/shared';
+import { AppError, ErrorCodes } from '@nantis/shared';
 import type { ArgumentsHost } from '@nestjs/common';
 import type { HttpAdapterHost } from '@nestjs/core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { AllExceptionsFilter } from '../src/errors/all-exceptions.filter.js';
-import { NestLoggerAdapter } from '../src/logging/logger.js';
+import { NestLoggerAdapter, describeError } from '../src/logging/logger.js';
 import type { AppLogger, LogFields } from '../src/logging/logger.js';
+import { runWithTraceContext } from '../src/logging/trace-context.js';
 import { createMemoryLogger } from './helpers.js';
 
 /** Simula código não tipado (dado externo): o tipo LogFields não protege em tempo de execução. */
@@ -80,6 +81,142 @@ describe('reproduções da 2ª revisão (logger em modo produção: descarta)', 
   });
 });
 
+/** Erro criado dentro de uma função cujo nome é o texto dado: o nome aparece no frame do V8. */
+function errorFromFunctionNamed(name: string): Error {
+  const factory = { [name]: () => new Error('safe') };
+  const create = factory[name];
+  if (create === undefined) throw new TypeError('fábrica ausente');
+  return create();
+}
+
+/** `details` com getter que lança (enumerável, como na reprodução). */
+function throwingGetter(key: string, text: string): Record<string, unknown> {
+  return Object.defineProperty({}, key, {
+    enumerable: true,
+    get() {
+      throw new Error(text);
+    },
+  });
+}
+
+/** `details` como Proxy que lança em qualquer operação. */
+function throwingProxy(text: string): Record<string, unknown> {
+  const boom = () => {
+    throw new Error(text);
+  };
+  return new Proxy({}, { ownKeys: boom, getOwnPropertyDescriptor: boom, get: boom, has: boom });
+}
+
+// Frame no formato "caminho/relativo:linha:coluna" ou "node:interno:linha:coluna"; nunca "at" nem nome de função.
+const RELATIVE_FRAME = /^(?:node:[\w/.-]+|[\w.@+-]+(?:\/[\w.@+-]+)*):\d+:\d+$/;
+
+describe.each([
+  { mode: 'produção (descarta)', strict: false },
+  { mode: 'estrito (lança)', strict: true },
+])('reproduções da revisão final — modo $mode', ({ strict }) => {
+  const CANARY = 'CANARIO_PRIVADO_X9';
+
+  function setupFilter() {
+    const memory = createMemoryLogger({ strict });
+    const reply = vi.fn<(response: unknown, body: unknown, status: number) => void>();
+    const filter = new AllExceptionsFilter({ httpAdapter: { reply } } as unknown as HttpAdapterHost, memory.logger);
+    const response = {};
+    const host = {
+      getType: () => 'http',
+      switchToHttp: () => ({ getRequest: () => new IncomingMessage(new Socket()), getResponse: () => response }),
+    } as unknown as ArgumentsHost;
+    const run = (exception: unknown) => {
+      runWithTraceContext({ traceId: 'abcdef123456', companyId: null, userId: null }, () => {
+        filter.catch(exception, host);
+      });
+    };
+    return { ...memory, reply, response, run };
+  }
+
+  it('nome de função na stack não vai para o log; cada frame vira caminho relativo:linha:coluna', () => {
+    const { logger, lines, records } = createMemoryLogger({ strict });
+    logger.error('http.request.failed', errorFromFunctionNamed(CANARY));
+    // Nome com parênteses e caminho falso dentro dele também não pode passar.
+    logger.error('http.request.failed', errorFromFunctionNamed(`x (/app/${CANARY}.js:1:1)`));
+
+    expect(lines.join('')).not.toContain(CANARY);
+    for (const record of records()) {
+      expect(record.stack).toEqual(
+        expect.arrayContaining([expect.stringMatching(/^apps\/api\/test\/logger\.leaks\.test\.ts:\d+:\d+$/)]),
+      );
+      for (const frame of record.stack as string[]) expect(frame).not.toMatch(/^at |[ ()]/);
+    }
+    // Formato exato antes do mascaramento do pino (que pode trocar "@" de caminhos do pnpm por "***").
+    for (const name of [CANARY, `x (/app/${CANARY}.js:1:1)`]) {
+      const stack = describeError(errorFromFunctionNamed(name)).stack ?? [];
+      expect(stack.length).toBeGreaterThan(0);
+      for (const frame of stack) expect(frame).toMatch(RELATIVE_FRAME);
+    }
+  });
+
+  it('getter que lança em AppError.details: o filtro responde normalmente e não registra o canário', () => {
+    const { reply, response, run, lines, records } = setupFilter();
+    run(new AppError('VALIDATION_FAILED', throwingGetter('ignored', CANARY)));
+
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(reply).toHaveBeenCalledWith(
+      response,
+      { error: 'VALIDATION_FAILED', message: ErrorCodes.VALIDATION_FAILED.message, ref: 'abcdef' },
+      ErrorCodes.VALIDATION_FAILED.http,
+    );
+    expect(records()[0]).toMatchObject({ event: 'http.request.failed', code: 'VALIDATION_FAILED' });
+    expect(lines.join('')).not.toContain(CANARY);
+  });
+
+  it('getter numa chave de ID e Proxy que lança em details: o filtro responde normalmente', () => {
+    const { reply, run, lines } = setupFilter();
+    run(new AppError('VALIDATION_FAILED', throwingGetter('contactId', CANARY)));
+    run(new AppError('VALIDATION_FAILED', throwingProxy(CANARY)));
+
+    expect(reply).toHaveBeenCalledTimes(2);
+    for (const call of reply.mock.calls) {
+      expect(call.slice(1)).toEqual([
+        { error: 'VALIDATION_FAILED', message: ErrorCodes.VALIDATION_FAILED.message, ref: 'abcdef' },
+        ErrorCodes.VALIDATION_FAILED.http,
+      ]);
+    }
+    expect(lines.join('')).not.toContain(CANARY);
+  });
+
+  it('falha inesperada dentro do filtro: catch() não lança e responde INTERNAL_ERROR uma vez', () => {
+    const { reply, response, run, lines } = setupFilter();
+    const error = new AppError('VALIDATION_FAILED');
+    Object.defineProperty(error, 'http', {
+      get() {
+        throw new Error(CANARY);
+      },
+    });
+
+    expect(() => {
+      run(error);
+    }).not.toThrow();
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(reply).toHaveBeenCalledWith(
+      response,
+      { error: 'INTERNAL_ERROR', message: ErrorCodes.INTERNAL_ERROR.message, ref: 'abcdef' },
+      500,
+    );
+    expect(lines.join('')).not.toContain(CANARY);
+  });
+
+  it('route com caminho real é descartado', () => {
+    const { logger, lines, records } = createMemoryLogger({ strict });
+    const thrown = attempt(() => {
+      logger.info('app.started', { route: '/patients/canario_privado_x9' });
+    });
+
+    expect(lines.join('').toLowerCase()).not.toContain(CANARY.toLowerCase());
+    expect(thrown.toLowerCase()).not.toContain(CANARY.toLowerCase());
+    if (strict) expect(thrown).toMatch(/LogFieldError/);
+    else expect(records()[0]).toMatchObject({ droppedCount: 1 });
+  });
+});
+
 describe('teste canário: o conteúdo privado não sai por nenhum caminho público', () => {
   const CANARY = 'CANARIO_PRIVADO_X9';
   const VALID_UUID = '0192f0c4-5b7e-7a3c-9d2e-4f6a8b1c3d5e'; // UUID v7
@@ -148,6 +285,17 @@ describe('teste canário: o conteúdo privado não sai por nenhum caminho públi
     run(() => {
       logger.error('http.request.failed', CANARY);
     });
+    // Nome de função num frame real da stack (com e sem caminho falso dentro do nome).
+    run(() => {
+      logger.error('http.request.failed', errorFromFunctionNamed(CANARY));
+    });
+    run(() => {
+      logger.error('http.request.failed', errorFromFunctionNamed(`x (/app/${CANARY}.js:1:1)`));
+    });
+    // route com caminho real (minúsculas, dentro do formato de caractere de rota).
+    run(() => {
+      logger.info('app.started', { route: `/patients/${CANARY.toLowerCase()}` });
+    });
     // details de AppError, pelo filtro de exceções.
     const filter = new AllExceptionsFilter(
       { httpAdapter: { reply: () => undefined } } as unknown as HttpAdapterHost,
@@ -163,6 +311,10 @@ describe('teste canário: o conteúdo privado não sai por nenhum caminho públi
       { [CANARY]: 'x' },
       { status: CANARY },
       { [`${CANARY}Id`]: VALID_UUID },
+      // Getters e Proxy que lançam: o filtro não pode cair nem registrar o texto.
+      throwingGetter('ignored', CANARY),
+      throwingGetter('contactId', CANARY),
+      throwingProxy(CANARY),
     ]) {
       run(() => {
         filter.catch(new AppError('VALIDATION_FAILED', details), host);
@@ -183,13 +335,13 @@ describe('teste canário: o conteúdo privado não sai por nenhum caminho públi
   it('modo produção (descarta): CANARY não aparece em nenhuma linha de saída', () => {
     const { logger, lines } = createMemoryLogger({ strict: false });
     injectEverywhere(logger, lines);
-    for (const line of lines) expect(line).not.toContain(CANARY);
+    for (const line of lines) expect(line.toLowerCase()).not.toContain(CANARY.toLowerCase());
   });
 
   it('modo estrito (lança): CANARY não aparece na saída nem nas mensagens dos erros lançados', () => {
     const { logger, lines } = createMemoryLogger({ strict: true });
     const thrown = injectEverywhere(logger, lines);
-    for (const line of lines) expect(line).not.toContain(CANARY);
-    for (const message of thrown) expect(message).not.toContain(CANARY);
+    for (const line of lines) expect(line.toLowerCase()).not.toContain(CANARY.toLowerCase());
+    for (const message of thrown) expect(message.toLowerCase()).not.toContain(CANARY.toLowerCase());
   });
 });

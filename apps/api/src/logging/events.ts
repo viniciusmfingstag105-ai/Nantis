@@ -7,6 +7,7 @@ export const LOG_EVENTS = [
   'app.started',
   'http.request.completed',
   'http.request.failed',
+  'http.filter.failed',
   'nest.log',
   'nest.error',
   'nest.warn',

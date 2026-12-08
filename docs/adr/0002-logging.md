@@ -1,6 +1,6 @@
 # ADR-0002: Logger da API com lista permitida e mascaramento como última camada
 
-- Data: 2026-12-01
+- Data: 2026-12-01 (revisada em 2026-12-08)
 - Status: aceita
 
 ## Contexto
@@ -24,6 +24,15 @@ A segunda versão (lista de chaves permitidas) teve mais quatro brechas na segun
 - uma mensagem de erro com várias linhas passava como frame da stack (`at Maria Silva: ...`);
 - `err.name` ia direto para `errName`, inclusive objetos com `toJSON`.
 
+A revisão final da Etapa 0 achou mais três:
+
+- o frame da stack era registrado inteiro, com o nome da função, e o nome pode vir de dado externo
+  (`({ [texto]: () => new Error() })[texto]()` gera `at Object.<texto> (...)`);
+- `pickIdFields` usava `Object.entries` em `AppError.details`, o que executava getters: um getter
+  que lança derrubava o filtro de exceções, e a requisição ficava sem resposta;
+- `route` aceitava qualquer texto no formato de caractere de rota, então
+  `route: '/patients/maria_silva'` saía inteiro no log.
+
 ## Decisão
 
 O código de aplicação loga só pelo `AppLogger` (`apps/api/src/logging/logger.ts`), uma API restrita
@@ -41,7 +50,7 @@ sobre o pino. As proteções vêm da estrutura da API; o mascaramento fica como 
    | `count`, `durationMs`, `attempt` | inteiro >= 0 com teto (100000, 600000 e 100) |
    | `port` | inteiro de 1 a 65535 |
    | `method` | enum de métodos HTTP |
-   | `route` | `/^\/[a-z0-9/:_-]{0,100}$/` ou `unmatched` |
+   | `route` | `unmatched` ou um padrão do registro de rotas (abaixo) |
    | `context` | enum de nomes de classe conhecidos (Nest) |
    | `code` | enum do catálogo de erros |
    | `securityEvent` | só `true` |
@@ -71,6 +80,13 @@ sobre o pino. As proteções vêm da estrutura da API; o mascaramento fica como 
    são descartados, porque um telefone ou CPF teria esse formato e, como número, nem passaria pelo
    mascaramento de texto.
 
+   **`route` só aceita padrões registrados.** O registro (`apps/api/src/logging/route-registry.ts`)
+   é montado uma vez em `createApp`, depois de `app.init()`, com o `route.path` de cada rota que o
+   Nest mapeou no Express, a mesma fonte de `req.route.path`. Antes de o registro estar pronto, só
+   `unmatched` passa. Um caminho real (`/patients/maria_silva`) nunca está no registro e é descartado,
+   mesmo com caracteres válidos. Um padrão contém só segmentos fixos e `:parâmetros` do código, então
+   um valor aceito nunca carrega dado de requisição.
+
    **`NODE_ENV` é obrigatório e exato.** A API não sobe se `NODE_ENV` não for exatamente
    `production`, `development` ou `test` (sem valor padrão; `prod`, `Production` e espaços extras são
    recusados). A validação fica em `apps/api/src/config/env.ts`, com teste em
@@ -87,12 +103,24 @@ sobre o pino. As proteções vêm da estrutura da API; o mascaramento fica como 
    - `code`, se for `AppError`, validado contra o catálogo;
    - a stack, recortada em duas etapas. Primeiro, remove o prefixo exato `${name}: ${message}` do
      início de `err.stack` (com mensagem vazia, o prefixo é só `${name}`); se a stack não começar com
-     ele, nenhuma stack é registrada. Depois, do resto, só ficam linhas que são frames reais: `at` +
-     caminho (`file://`, `node:`, `/` ou `C:\`) + `:linha:coluna`.
+     ele, nenhuma stack é registrada. Depois, **cada frame vira só `caminho:linha:coluna`**: o local
+     é lido do último `(...)` da linha (ou do que vem depois de `at`, num frame sem nome), e o caminho
+     é reescrito relativo à raiz do monorepo (`apps/api/src/x.ts:12:5`) ou mantido como `node:...`.
+     **O nome da função nunca é registrado**, porque pode vir de dado externo (chave computada).
+     Frame sem arquivo (`<anonymous>`, `eval`), fora da raiz ou com caractere fora de
+     `[A-Za-z0-9_.@+-/]` é descartado. O caminho relativo também não expõe o diretório da máquina.
 
    `err.name`, `err.cause` e as propriedades do erro nunca são serializados. O filtro de exceções
-   registra método e padrão da rota, nunca URL, query ou corpo. De `details` passam só as chaves de
-   ID registradas e com valor válido, e o resto é ignorado em silêncio.
+   registra método e padrão da rota, nunca URL, query ou corpo.
+
+   **`details` é lido sem executar código.** Só as chaves de `ID_FIELDS` são consultadas, uma a uma,
+   com `Object.getOwnPropertyDescriptor`; propriedade com `get`/`set` é ignorada, e nada de
+   `details` é enumerado. Tudo fica em `try/catch`: se a leitura falhar (ex.: Proxy), o log sai sem
+   os IDs de `details`.
+
+   **O `catch()` do filtro nunca lança.** O corpo inteiro fica num `try`; qualquer falha cai num
+   fallback que registra `http.filter.failed` (só `errName` e frames, como qualquer erro) e responde
+   `INTERNAL_ERROR` (500) com o `traceId` já obtido. Cada passo do fallback tem o próprio `try`.
 5. **Mascaramento como última camada.** O hook `streamWrite` do pino mascara a linha já serializada
    (telefone, e-mail, CPF, tokens, pares `senha=`/`"password":"..."` e campos com nome sensível).
    Os campos de contexto ficam de fora: já foram validados (o `traceId` só aceita UUID ou hex de 16
@@ -103,8 +131,8 @@ sobre o pino. As proteções vêm da estrutura da API; o mascaramento fica como 
 ### Teste canário
 
 O teste `apps/api/test/logger.leaks.test.ts` injeta `CANARY = 'CANARIO_PRIVADO_X9'` por todos os
-caminhos públicos do logger e exige que o texto não apareça em nenhuma linha de saída, nem nas
-mensagens dos erros lançados no modo estrito. O teste roda nos dois modos (descarta e lança) e cobre:
+caminhos públicos do logger e exige que o texto não apareça (sem diferenciar maiúsculas) em nenhuma
+linha de saída, nem nas mensagens dos erros lançados no modo estrito. O teste roda nos dois modos (descarta e lança) e cobre:
 
 - valor de cada campo permitido e de uma chave de ID registrada;
 - nome de campo, inclusive `${CANARY}Id` com valor UUID válido (direto, em `child()` e em `details`);
@@ -113,7 +141,10 @@ mensagens dos erros lançados no modo estrito. O teste roda nos dois modos (desc
 - `err.name`, inclusive com `toJSON`;
 - `err.cause` e `AggregateError`;
 - valor lançado que não é `Error`;
-- `details` de `AppError`, pelo filtro de exceções;
+- nome de função num frame real da stack, inclusive com parênteses e caminho falso no nome;
+- `route` com caminho real (`/patients/canario_privado_x9`);
+- `details` de `AppError`, pelo filtro de exceções, inclusive getter que lança (em chave qualquer e
+  em chave de ID) e Proxy que lança em toda operação;
 - mensagem e contexto do adaptador do Nest.
 
 **Todo caminho público novo do logger entra nesse teste.**
@@ -152,11 +183,16 @@ mensagens dos erros lançados no modo estrito. O teste roda nos dois modos (desc
   nunca lançam). Mitigação: `NODE_ENV=production` fixo na imagem Docker, quando ela existir em `infra/`.
 
 - **Padrão da rota depende do Express.** O `routePatternOf` lê `req.route.path`, que o Express
-  preenche quando uma rota casa. É um detalhe interno da plataforma, não uma API do Nest. Se a API
-  migrar para Fastify, ou se o Express mudar esse campo, toda rota passa a aparecer como
-  `unmatched`. Nada vaza, mas o log perde a rota. Mitigação: o teste e2e
+  preenche quando uma rota casa, e o registro de rotas lê `app.router.stack` do Express 5. São
+  detalhes internos da plataforma, não APIs do Nest. Se a API migrar para Fastify, ou se o Express
+  mudar esses campos, toda rota passa a aparecer como `unmatched` (ou é descartada). Nada vaza, mas
+  o log perde a rota. Mitigação: o teste e2e
   `reaproveita o x-trace-id válido e registra o padrão da rota` exige `route: '/health'` e quebra
-  nesse caso. Numa troca de plataforma, ler o padrão pelos metadados do handler do Nest.
+  nesse caso, assim como o teste e2e do registro de padrões de rota. Numa troca de plataforma, ler
+  o padrão pelos metadados do handler do Nest.
+- **Frames de `node_modules` mascarados.** O mascaramento final pode trocar trechos de caminhos do
+  pnpm com `@` (`vitest@5.1.2_@types...`) por `***`, como se fossem e-mails. Os frames do código da
+  aplicação não são afetados; o formato exato é testado direto em `describeError`.
 - **Contexto do traceId em rotas POST (NAN-1).** O parser de corpo pode perder o AsyncLocalStorage.
   O filtro já usa o contexto guardado por requisição; os logs dentro do handler ainda precisam do
   teste previsto para a Etapa 3.

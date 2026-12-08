@@ -3,6 +3,7 @@ import { healthResponseSchema } from '@nantis/shared';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app.factory.js';
+import { LogFieldError } from '../src/logging/logger.js';
 import { createMemoryLogger } from './helpers.js';
 
 const TRACE_HEX = '0af7651916cd43dd8448eb211c80319c';
@@ -104,6 +105,26 @@ describe('API (e2e)', () => {
         const accessLog = await waitForAccessLog(responseTraceId);
         expect(accessLog.traceId).toBe(responseTraceId);
         expect(memory.records().some((r) => r.traceId === '[REDACTED]' || r.traceId === '***.***.***-**')).toBe(false);
+      },
+    );
+  });
+
+  describe('registro de padrões de rota (montado a partir das rotas mapeadas do Nest)', () => {
+    it("'/health' e 'unmatched' passam no campo route", () => {
+      const before = memory.records().length;
+      memory.logger.info('app.started', { route: '/health' });
+      memory.logger.info('app.started', { route: 'unmatched' });
+      expect(memory.records().slice(before)).toMatchObject([{ route: '/health' }, { route: 'unmatched' }]);
+    });
+
+    it.each(['/patients/canario_privado_x9', '/contacts/:id', '/health/', '/nao-existe'])(
+      'caminho não registrado %s é descartado (modo estrito lança)',
+      (route) => {
+        const before = memory.lines.length;
+        expect(() => {
+          memory.logger.info('app.started', { route });
+        }).toThrow(LogFieldError);
+        expect(memory.lines.length).toBe(before);
       },
     );
   });

@@ -3,6 +3,7 @@ import type { ErrorCode } from '@nantis/shared';
 import { z } from 'zod';
 
 import { CONTEXT_KEYS } from './pino.js';
+import { isRegisteredRoutePattern } from './route-registry.js';
 
 /**
  * Registro único de campos de log: cada campo permitido tem o próprio validador Zod.
@@ -86,7 +87,8 @@ export const FIELD_SCHEMAS = {
   code: z.enum(ERROR_CODES),
   status: z.literal(HTTP_STATUSES),
   method: z.enum(HTTP_METHODS),
-  route: z.union([z.literal('unmatched'), z.string().regex(/^\/[a-z0-9/:_-]{0,100}$/)]),
+  // Só padrões do registro montado com as rotas do Nest (route-registry.ts), nunca um caminho real.
+  route: z.union([z.literal('unmatched'), z.string().refine(isRegisteredRoutePattern)]),
   durationMs: nonNegativeInt(600_000),
   count: nonNegativeInt(100_000),
   attempt: nonNegativeInt(100),
@@ -102,7 +104,6 @@ export type FieldName = keyof typeof FIELD_SCHEMAS;
 export type LogFields = { readonly [K in FieldName]?: z.infer<(typeof FIELD_SCHEMAS)[K]> };
 
 const CONTEXT: ReadonlySet<string> = new Set(CONTEXT_KEYS);
-const ID_FIELD_SET: ReadonlySet<string> = new Set(ID_FIELDS);
 
 function schemaFor(key: string): z.ZodType | undefined {
   if (CONTEXT.has(key) || !Object.hasOwn(FIELD_SCHEMAS, key)) return undefined;
@@ -155,20 +156,43 @@ export function validOrOmit<K extends FieldName>(
 }
 
 /**
+ * Valor de uma propriedade própria de dado, sem executar getter nem setter.
+ *
+ * Segurança: lê pelo descritor (`Object.getOwnPropertyDescriptor`); propriedade com get/set é
+ * ignorada. Pode lançar se `record` for um Proxy: quem chama protege com try/catch.
+ *
+ * @param record objeto de origem
+ * @param key nome da propriedade
+ * @returns o valor, ou `undefined` se não for propriedade própria de dado
+ */
+export function ownDataValue(record: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(record, key);
+  if (!descriptor || descriptor.get !== undefined || descriptor.set !== undefined) return undefined;
+  return descriptor.value;
+}
+
+/**
  * Seleciona só as chaves de ID do registro (ID_FIELDS) com valor de ID válido, em silêncio.
  *
- * Regras: para `details` de AppError no filtro de exceções, que nunca pode falhar; o resto de
- * `details` (inclusive chaves `...Id` fora do registro) é ignorado sem erro e sem contagem.
+ * Regras: para `details` de AppError no filtro de exceções, que nunca pode falhar. Lê só as chaves
+ * de ID_FIELDS, e só se forem propriedades próprias de dado; o resto de `details` (inclusive chaves
+ * `...Id` fora do registro) nem é lido. Qualquer falha (ex.: Proxy) resulta em `{}`.
+ * Segurança: nenhum getter ou setter de `details` é executado; nada de `details` é enumerado.
  *
  * @param record dados arbitrários
- * @returns só os pares de ID registrados e válidos
+ * @returns só os pares de ID registrados e válidos (vazio se a leitura falhar)
  */
-export function pickIdFields(record: Readonly<Record<string, unknown>> | undefined): LogFields {
-  const out: Partial<Record<IdField, string>> = {};
-  for (const [key, value] of Object.entries(record ?? {})) {
-    if (CONTEXT.has(key) || !ID_FIELD_SET.has(key)) continue;
-    const parsed = idValueSchema.safeParse(value);
-    if (parsed.success) out[key as IdField] = parsed.data;
+export function pickIdFields(record: unknown): LogFields {
+  if (typeof record !== 'object' || record === null) return {};
+  try {
+    const out: Partial<Record<IdField, string>> = {};
+    for (const key of ID_FIELDS) {
+      if (CONTEXT.has(key)) continue;
+      const parsed = idValueSchema.safeParse(ownDataValue(record, key));
+      if (parsed.success) out[key] = parsed.data;
+    }
+    return out;
+  } catch {
+    return {};
   }
-  return out;
 }

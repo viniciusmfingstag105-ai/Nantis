@@ -168,7 +168,9 @@ describe('AppLogger', () => {
 
     const [unknownError, appError] = records();
     expect(unknownError).toMatchObject({ level: 'error', errName: 'Error' });
-    expect(unknownError?.stack).toEqual(expect.arrayContaining([expect.stringMatching(/^at /)]));
+    expect(unknownError?.stack).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^apps\/api\/test\/logger\.test\.ts:\d+:\d+$/)]),
+    );
     expect(appError).toMatchObject({ errName: 'AppError', code: 'SCHED_SLOT_TAKEN' });
     expect(lines.join('')).not.toMatch(/PessoaExemplo|CONTEUDO_PRIVADO/);
   });
@@ -188,11 +190,25 @@ describe('AppLogger', () => {
     expect(lines).toHaveLength(0);
   });
 
+  it('route: antes do registro de rotas estar pronto, só unmatched é aceito', () => {
+    // Este arquivo não monta a aplicação, então o registro de padrões de rota está vazio.
+    const { logger, records } = createMemoryLogger({ strict: false });
+    logger.info('app.started', { route: 'unmatched' });
+    logger.info('app.started', { route: '/health' });
+    logger.info('app.started', { route: '/contacts/:id' });
+    expect(records()[0]).toMatchObject({ route: 'unmatched' });
+    expect(records()[0]).not.toHaveProperty('droppedCount');
+    for (const record of records().slice(1)) {
+      expect(record).toMatchObject({ droppedCount: 1 });
+      expect(record).not.toHaveProperty('route');
+    }
+  });
+
   it('valida cada campo pelo próprio validador', () => {
     const { logger, records } = createMemoryLogger({ strict: false });
     logger.info('http.request.completed', {
       method: 'GET',
-      route: '/contacts/:id',
+      route: 'unmatched',
       status: 200,
       durationMs: 12,
       code: 'NOT_FOUND',

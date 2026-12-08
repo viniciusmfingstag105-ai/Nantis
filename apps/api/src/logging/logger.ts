@@ -1,3 +1,6 @@
+import { isAbsolute, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import { AppError } from '@nantis/shared';
 import type { LoggerService } from '@nestjs/common';
 import type { Logger } from 'pino';
@@ -99,8 +102,16 @@ function wrap(base: Logger, strict: boolean): AppLogger {
 }
 
 const ERROR_NAME = /^[A-Z][A-Za-z]{0,40}(Error|Exception)$/;
-// Frame real do V8: "at [função ](caminho:linha:coluna)" com caminho file://, node:, / ou C:\.
-const STACK_FRAME = /^at (?:[^()]* \()?(?:file:\/\/|node:|\/|[A-Za-z]:\\)[^()]*:\d+:\d+\)?$/;
+// Raiz do monorepo: este arquivo fica em apps/api/{src,dist}/logging/, nos dois casos 4 níveis abaixo.
+const PROJECT_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+// Local do frame: o último "(...)" da linha (o V8 o escreve depois do nome da função) ou, sem nome,
+// tudo depois de "at ". O nome da função nunca é lido.
+const FRAME_WITH_NAME = /\(([^()]+)\)$/;
+const FRAME_WITHOUT_NAME = /^at ([^\s()]+)$/;
+const LOCATION = /^(.+):(\d{1,7}):(\d{1,7})$/;
+const NODE_INTERNAL = /^node:[a-z0-9_/.-]{1,120}$/i;
+const RELATIVE_PATH = /^[A-Za-z0-9_.@+-]{1,120}(?:\/[A-Za-z0-9_.@+-]{1,120}){0,40}$/;
+const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/])/;
 
 /**
  * Descreve um erro sem a mensagem e sem nada que o chamador controle livremente.
@@ -108,11 +119,13 @@ const STACK_FRAME = /^at (?:[^()]* \()?(?:file:\/\/|node:|\/|[A-Za-z]:\\)[^()]*:
  * Regras:
  * - `errName` só se `name` for texto no formato `XxxError`/`XxxException`; senão, `Error`.
  * - Stack: remove o prefixo exato `${name}: ${message}` (ou só `${name}` com mensagem vazia) do
- *   início de `err.stack`; se a stack não começar com ele, não registra stack nenhuma. Depois, mantém
- *   só as linhas que são frames reais (`at` + caminho de arquivo + `:linha:coluna`).
+ *   início de `err.stack`; se a stack não começar com ele, não registra stack nenhuma. Depois, cada
+ *   frame vira só `caminho:linha:coluna`, com caminho relativo à raiz do projeto (ou `node:...`).
+ *   Frame sem local de arquivo, fora da raiz ou com caractere fora do formato é descartado.
  * - `code` só para AppError, validado contra o catálogo.
- * Segurança: nunca serializa `err.name`, `err.cause` nem propriedades do erro; getters que lançam
- * resultam em `{ errName: 'Error' }`.
+ * Segurança: nunca serializa `err.name`, `err.cause`, propriedades do erro nem o nome da função
+ * dos frames (pode vir de dado externo, ex.: chave computada); getters que lançam resultam em
+ * `{ errName: 'Error' }`. O caminho relativo também não expõe o diretório da máquina.
  *
  * @param err o que foi lançado
  * @returns `{ errName, code?, stack? }`
@@ -142,8 +155,33 @@ function stackFrames(name: unknown, message: unknown, stack: unknown): string[] 
   return stack
     .slice(header.length)
     .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => STACK_FRAME.test(line));
+    .map((line) => normalizeFrame(line.trim()))
+    .filter((frame) => frame !== undefined);
+}
+
+/** Converte uma linha `at ...` do V8 em `caminho/relativo:linha:coluna`, sem o nome da função. */
+function normalizeFrame(line: string): string | undefined {
+  if (!line.startsWith('at ')) return undefined;
+  const location = (FRAME_WITH_NAME.exec(line) ?? FRAME_WITHOUT_NAME.exec(line))?.[1];
+  const parts = location === undefined ? null : LOCATION.exec(location);
+  if (!parts) return undefined;
+  const [, file = '', lineNumber, column] = parts;
+  const path = NODE_INTERNAL.test(file) ? file : relativeToRoot(file);
+  return path === undefined ? undefined : `${path}:${lineNumber}:${column}`;
+}
+
+/** Caminho relativo à raiz do projeto, com `/`; `undefined` se não for arquivo dentro da raiz. */
+function relativeToRoot(file: string): string | undefined {
+  let absolute: string;
+  try {
+    absolute = file.startsWith('file://') ? fileURLToPath(file) : file;
+  } catch {
+    return undefined;
+  }
+  if (!ABSOLUTE_PATH.test(absolute)) return undefined;
+  const path = relative(PROJECT_ROOT, absolute).replaceAll('\\', '/');
+  if (path.startsWith('..') || isAbsolute(path)) return undefined;
+  return RELATIVE_PATH.test(path) ? path : undefined;
 }
 
 /**

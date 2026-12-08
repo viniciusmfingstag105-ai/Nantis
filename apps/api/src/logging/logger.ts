@@ -110,11 +110,12 @@ const PROJECT_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 const FRAME_WITH_NAME = /\(([^()]+)\)$/;
 const FRAME_WITHOUT_NAME = /^at ([^\s()]+)$/;
 const LOCATION = /^(.+):(\d{1,7}):(\d{1,7})$/;
-const NODE_INTERNAL = /^node:[a-z0-9_/.-]{1,120}$/i;
 const RELATIVE_PATH = /^[A-Za-z0-9_.@+-]{1,120}(?:\/[A-Za-z0-9_.@+-]{1,120}){0,40}$/;
 const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/])/;
 // Teto de frames por erro: suficiente para diagnóstico, sem linhas enormes no log.
 const MAX_FRAMES = 15;
+// Teto de linhas da stack examinadas: limita o trabalho (e as idas ao disco) com stacks enormes.
+const MAX_EXAMINED_LINES = 50;
 // Cache de "o arquivo existe?" por caminho absoluto, para não ir ao disco a cada erro.
 const MAX_CACHED_PATHS = 500;
 const fileExistsCache = new Map<string, boolean>();
@@ -126,9 +127,10 @@ const fileExistsCache = new Map<string, boolean>();
  * - `errName` só se `name` for texto no formato `XxxError`/`XxxException`; senão, `Error`.
  * - Stack: remove o prefixo exato `${name}: ${message}` (ou só `${name}` com mensagem vazia) do
  *   início de `err.stack`; se a stack não começar com ele, não registra stack nenhuma. Depois, cada
- *   frame vira só `caminho:linha:coluna`, com caminho relativo à raiz do projeto (ou `node:...`).
- *   Frame sem local de arquivo, fora da raiz, de arquivo que não existe no disco ou com caractere
- *   fora do formato é descartado. No máximo 15 frames.
+ *   frame vira só `caminho:linha:coluna`, com caminho relativo à raiz do projeto. Todo frame
+ *   registrado corresponde a um arquivo existente no disco: frames `node:`, sem local de arquivo,
+ *   fora da raiz, de arquivo inexistente ou com caractere fora do formato são omitidos. No máximo
+ *   50 linhas examinadas e 15 frames registrados.
  * - `code` só para AppError, validado contra o catálogo.
  * Segurança: nunca serializa `err.name`, `err.cause`, propriedades do erro nem o nome da função
  * dos frames (pode vir de dado externo, ex.: chave computada); getters que lançam resultam em
@@ -160,12 +162,19 @@ function stackFrames(name: unknown, message: unknown, stack: unknown): string[] 
   if (typeof stack !== 'string' || typeof message !== 'string') return [];
   const header = message === '' ? String(name) : `${String(name)}: ${message}`;
   if (!stack.startsWith(header)) return [];
-  return stack
+  // PERF: o custo é limitado pela entrada, não pela saída: no máximo MAX_EXAMINED_LINES linhas
+  // passam pela normalização (cada uma pode ir ao disco), e o laço para com MAX_FRAMES válidos.
+  const lines = stack
     .slice(header.length)
-    .split('\n')
-    .map((line) => normalizeFrame(line.trim()))
-    .filter((frame) => frame !== undefined)
-    .slice(0, MAX_FRAMES);
+    .split('\n', MAX_EXAMINED_LINES + 1)
+    .slice(1);
+  const frames: string[] = [];
+  for (const line of lines) {
+    const frame = normalizeFrame(line.trim());
+    if (frame !== undefined) frames.push(frame);
+    if (frames.length >= MAX_FRAMES) break;
+  }
+  return frames;
 }
 
 /** Converte uma linha `at ...` do V8 em `caminho/relativo:linha:coluna`, sem o nome da função. */
@@ -175,7 +184,8 @@ function normalizeFrame(line: string): string | undefined {
   const parts = location === undefined ? null : LOCATION.exec(location);
   if (!parts) return undefined;
   const [, file = '', lineNumber, column] = parts;
-  const path = NODE_INTERNAL.test(file) ? file : relativeToRoot(file);
+  // Frames `node:` são sempre omitidos: não há arquivo no disco para provar que são reais.
+  const path = relativeToRoot(file);
   return path === undefined ? undefined : `${path}:${lineNumber}:${column}`;
 }
 

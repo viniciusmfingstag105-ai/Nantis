@@ -41,6 +41,12 @@ A revisão seguinte achou mais duas:
   AsyncLocalStorage se perdia, a linha saía com `traceId: null`, enquanto a resposta levava o `ref`
   do contexto da requisição.
 
+E a última revisão, mais uma brecha e um custo:
+
+- frames `node:` eram aceitos só pelo formato, sem verificar existência: `node:<texto>:1:2` passava;
+- o teto de 15 frames limitava a saída, mas não o processamento: uma stack com milhares de caminhos
+  inexistentes fazia milhares de `existsSync`.
+
 ## Decisão
 
 O código de aplicação loga só pelo `AppLogger` (`apps/api/src/logging/logger.ts`), uma API restrita
@@ -113,14 +119,17 @@ sobre o pino. As proteções vêm da estrutura da API; o mascaramento fica como 
      início de `err.stack` (com mensagem vazia, o prefixo é só `${name}`); se a stack não começar com
      ele, nenhuma stack é registrada. Depois, **cada frame vira só `caminho:linha:coluna`**: o local
      é lido do último `(...)` da linha (ou do que vem depois de `at`, num frame sem nome), e o caminho
-     é reescrito relativo à raiz do monorepo (`apps/api/src/x.ts:12:5`) ou mantido como `node:...`.
+     é reescrito relativo à raiz do monorepo (`apps/api/src/x.ts:12:5`).
      **O nome da função nunca é registrado**, porque pode vir de dado externo (chave computada).
      Frame sem arquivo (`<anonymous>`, `eval`), fora da raiz ou com caractere fora de
      `[A-Za-z0-9_.@+-/]` é descartado. O caminho relativo também não expõe o diretório da máquina.
-     **Só entra caminho de arquivo que existe no disco** (`existsSync`), porque `err.stack` pode ser
-     reescrita com um caminho inventado que carrega dado no nome. O resultado fica num cache por
-     caminho absoluto (`Map`, até 500 entradas; cheio, sai a mais antiga). **No máximo 15 frames**
-     por erro.
+     **Todo frame registrado corresponde a um arquivo existente no disco; frames `node:` e de
+     arquivos inexistentes são omitidos; no máximo 50 linhas examinadas e 15 frames registrados.**
+     A existência é verificada com `existsSync`, porque `err.stack` pode ser reescrita com um
+     caminho inventado que carrega dado no nome. Frames `node:` não têm arquivo no disco para provar
+     que são reais, então saem sempre. O resultado fica num cache por caminho absoluto (`Map`, até
+     500 entradas; cheio, sai a mais antiga). O laço para ao chegar a 15 frames válidos e nunca
+     passa das 50 primeiras linhas da stack, então uma stack enorme custa no máximo 50 verificações.
 
    `err.name`, `err.cause` e as propriedades do erro nunca são serializados. O filtro de exceções
    registra método e padrão da rota, nunca URL, query ou corpo.
@@ -161,6 +170,7 @@ linha de saída, nem nas mensagens dos erros lançados no modo estrito. O teste 
 - frame com arquivo inexistente dentro do monorepo (`apps/api/src/CANARIO_PRIVADO_X9.ts`), direto e
   por `http.filter.failed`;
 - fallback do filtro fora do AsyncLocalStorage, com o contexto vindo do WeakMap da requisição;
+- frame `node:CANARIO_PRIVADO_X9:1:2` inventado, direto e por `http.filter.failed`;
 - `route` com caminho real (`/patients/canario_privado_x9`);
 - `details` de `AppError`, pelo filtro de exceções, inclusive getter que lança (em chave qualquer e
   em chave de ID) e Proxy que lança em toda operação;

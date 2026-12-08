@@ -133,8 +133,8 @@ function throwingProxy(text: string): Record<string, unknown> {
   return new Proxy({}, { ownKeys: boom, getOwnPropertyDescriptor: boom, get: boom, has: boom });
 }
 
-// Frame no formato "caminho/relativo:linha:coluna" ou "node:interno:linha:coluna"; nunca "at" nem nome de função.
-const RELATIVE_FRAME = /^(?:node:[\w/.-]+|[\w.@+-]+(?:\/[\w.@+-]+)*):\d+:\d+$/;
+// Frame no formato "caminho/relativo:linha:coluna"; nunca "at", nome de função nem "node:".
+const RELATIVE_FRAME = /^[\w.@+-]+(?:\/[\w.@+-]+)*:\d+:\d+$/;
 
 describe.each([
   { mode: 'produção (descarta)', strict: false },
@@ -245,6 +245,28 @@ describe.each([
     expect(reply).toHaveBeenCalledTimes(1);
     expect(records().find((r) => r.event === 'http.filter.failed')).toBeDefined();
     expect(lines.join('')).not.toContain(CANARY);
+  });
+
+  it('frame node: inventado é descartado, direto e via http.filter.failed', () => {
+    const { logger, lines, records } = createMemoryLogger({ strict });
+    logger.error('http.request.failed', errorWithFrames(`node:${CANARY}`, THIS_FILE));
+    expect(records()[0]?.stack).toEqual([expect.stringMatching(/^apps\/api\/test\/logger\.leaks\.test\.ts:2:2$/)]);
+    expect(lines.join('')).not.toContain(CANARY);
+
+    const viaFilter = setupFilter();
+    viaFilter.run(appErrorWithThrowingHttp(errorWithFrames(`node:${CANARY}`)));
+    expect(viaFilter.reply).toHaveBeenCalledTimes(1);
+    expect(viaFilter.records().find((r) => r.event === 'http.filter.failed')).toBeDefined();
+    expect(viaFilter.lines.join('')).not.toContain(CANARY);
+  });
+
+  it('frames node: reais também são omitidos', () => {
+    const { logger, records } = createMemoryLogger({ strict });
+    logger.error(
+      'http.request.failed',
+      errorWithFrames('node:internal/process/task_queues', 'node:internal/modules/esm/loader', THIS_FILE),
+    );
+    expect(records()[0]?.stack).toEqual([expect.stringMatching(/^apps\/api\/test\/logger\.leaks\.test\.ts:3:2$/)]);
   });
 
   it('no máximo 15 frames são registrados', () => {
@@ -369,6 +391,10 @@ describe('teste canário: o conteúdo privado não sai por nenhum caminho públi
     run(() => {
       logger.error('http.request.failed', errorWithFrames(MISSING_FILE));
     });
+    // Frame node: inventado, com o canário no nome do "módulo".
+    run(() => {
+      logger.error('http.request.failed', errorWithFrames(`node:${CANARY}`));
+    });
     // route com caminho real (minúsculas, dentro do formato de caractere de rota).
     run(() => {
       logger.info('app.started', { route: `/patients/${CANARY.toLowerCase()}` });
@@ -414,6 +440,9 @@ describe('teste canário: o conteúdo privado não sai por nenhum caminho públi
     });
     run(() => {
       filter.catch(appErrorWithThrowingHttp(new Error(CANARY)), tracedHost);
+    });
+    run(() => {
+      filter.catch(appErrorWithThrowingHttp(errorWithFrames(`node:${CANARY}`)), tracedHost);
     });
     // Adaptador do Nest: mensagem e contexto.
     const nest = new NestLoggerAdapter(logger);

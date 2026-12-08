@@ -1,0 +1,361 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import { asRole, asUser, createTestDatabase, createUser } from '../src/test-db.js';
+import type { Queryable, TestDatabase } from '../src/test-db.js';
+
+// Teste de isolamento entre empresas no banco (bloqueante no CI). Roda no PGlite (local) e contra o
+// Postgres real do Supabase (CI, TEST_DATABASE_URL). Fixtures não dependem de superusuário: empresas
+// nascem por app.create_company e vínculos extras entram como nantis_definer.
+
+const TRACE = '0af7651916cd43dd8448eb211c80319c';
+
+type Role = 'owner' | 'admin' | 'staff';
+
+describe('isolamento entre empresas (RLS)', () => {
+  let db: TestDatabase;
+  // Empresa A: owner, admin e staff. Empresa B: owner. Sem vínculo: outsider.
+  let companyA: string;
+  let companyB: string;
+  let ownerA: string;
+  let adminA: string;
+  let staffA: string;
+  let ownerB: string;
+  let outsider: string;
+
+  const createCompany = async (userId: string, name: string): Promise<string> => {
+    const [row] = await asUser(db, { userId }, (tx) =>
+      tx.query<{ id: string }>('select app.create_company($1, $2) as id', [name, TRACE]),
+    );
+    if (!row) throw new Error('empresa não criada');
+    return row.id;
+  };
+
+  const addMember = (companyId: string, userId: string, role: Role) =>
+    asRole(db, 'nantis_definer', (tx) =>
+      tx.query('insert into app.memberships (company_id, user_id, role) values ($1, $2, $3)', [
+        companyId,
+        userId,
+        role,
+      ]),
+    );
+
+  const as = <T>(userId: string, companyId: string | null, fn: (tx: Queryable) => Promise<T>) =>
+    asUser(db, { userId, companyId }, fn);
+
+  const count = async (tx: Queryable, sql: string, params: unknown[] = []) => {
+    const [row] = await tx.query<{ n: number }>(`select count(*)::int as n from (${sql}) s`, params);
+    return row?.n ?? -1;
+  };
+
+  const nameOf = (userId: string, companyId: string) =>
+    as(userId, companyId, async (tx) => {
+      const [row] = await tx.query<{ name: string }>('select name from app.companies where id = $1', [companyId]);
+      return row?.name;
+    });
+
+  beforeAll(async () => {
+    db = await createTestDatabase();
+    [ownerA, adminA, staffA, ownerB, outsider] = (await Promise.all(
+      Array.from({ length: 5 }, () => createUser(db)),
+    )) as [string, string, string, string, string];
+    companyA = await createCompany(ownerA, 'Clínica A');
+    companyB = await createCompany(ownerB, 'Clínica B');
+    await addMember(companyA, adminA, 'admin');
+    await addMember(companyA, staffA, 'staff');
+  });
+
+  afterAll(async () => {
+    await db.close();
+  });
+
+  describe('ajuste A: funções security definer sem recursão nem negação total', () => {
+    it('membro enxerga a própria empresa e os vínculos dela', async () => {
+      await as(staffA, companyA, async (tx) => {
+        expect(await tx.query('select name from app.companies')).toEqual([{ name: 'Clínica A' }]);
+        expect(await count(tx, 'select 1 from app.memberships')).toBe(3);
+        expect(await tx.query('select app.current_company_id() as id')).toEqual([{ id: companyA }]);
+        expect(await tx.query('select app.current_member_role()::text as role')).toEqual([{ role: 'staff' }]);
+      });
+    });
+
+    it('sem membership não enxerga nada, mesmo com o claim da empresa', async () => {
+      await as(outsider, companyA, async (tx) => {
+        expect(await count(tx, 'select 1 from app.companies')).toBe(0);
+        expect(await count(tx, 'select 1 from app.memberships')).toBe(0);
+        expect(await tx.query('select app.current_company_id() as id')).toEqual([{ id: null }]);
+      });
+    });
+
+    it('sem claim de empresa não enxerga nada', async () => {
+      await as(ownerA, null, async (tx) => {
+        expect(await count(tx, 'select 1 from app.companies')).toBe(0);
+        expect(await count(tx, 'select 1 from app.memberships')).toBe(0);
+      });
+    });
+
+    it('as funções security definer pertencem a nantis_definer, sem BYPASSRLS', async () => {
+      const rows = await db.query<{ fn: string; owner: string; bypass: boolean; definer: boolean }>(`
+        select p.proname as fn, r.rolname as owner, r.rolbypassrls as bypass, p.prosecdef as definer
+        from pg_proc p join pg_roles r on r.oid = p.proowner
+        where p.pronamespace = 'app'::regnamespace and p.prosecdef
+        order by p.proname`);
+      expect(rows.map((r) => r.fn)).toEqual([
+        'create_company',
+        'current_company_id',
+        'current_member_role',
+        'membership_in_other_company',
+        'write_audit',
+      ]);
+      for (const row of rows) expect(row).toMatchObject({ owner: 'nantis_definer', bypass: false });
+    });
+  });
+
+  describe('usuário da empresa A não lê, não altera e não apaga nada da empresa B', () => {
+    it('não lê B: nem pelo id, nem trocando o claim para B', async () => {
+      await as(ownerA, companyA, async (tx) => {
+        expect(await count(tx, 'select 1 from app.companies where id = $1', [companyB])).toBe(0);
+        expect(await count(tx, 'select 1 from app.memberships where company_id = $1', [companyB])).toBe(0);
+        expect(await count(tx, 'select 1 from app.audit_log where company_id = $1', [companyB])).toBe(0);
+      });
+      await as(ownerA, companyB, async (tx) => {
+        expect(await count(tx, 'select 1 from app.companies')).toBe(0);
+        expect(await count(tx, 'select 1 from app.memberships')).toBe(0);
+        expect(await count(tx, 'select 1 from app.audit_log')).toBe(0);
+      });
+    });
+
+    it('não altera B', async () => {
+      const updated = await as(ownerA, companyA, (tx) =>
+        tx.query("update app.companies set name = 'Invadida' where id = $1 returning id", [companyB]),
+      );
+      const viaClaim = await as(ownerA, companyB, (tx) =>
+        tx.query("update app.companies set name = 'Invadida' returning id"),
+      );
+      expect(updated).toEqual([]);
+      expect(viaClaim).toEqual([]);
+      expect(await nameOf(ownerB, companyB)).toBe('Clínica B');
+    });
+
+    it('não apaga vínculos de B', async () => {
+      const deleted = await as(ownerA, companyA, (tx) =>
+        tx.query('delete from app.memberships where company_id = $1 returning id', [companyB]),
+      );
+      expect(deleted).toEqual([]);
+      expect(await as(ownerB, companyB, (tx) => count(tx, 'select 1 from app.memberships'))).toBe(1);
+    });
+
+    it('não grava auditoria em B', async () => {
+      await expect(
+        as(ownerA, companyB, (tx) =>
+          tx.query("select app.write_audit('company.updated', 'company', $1, $2)", [companyB, TRACE]),
+        ),
+      ).rejects.toThrow(/sem empresa atual/);
+    });
+
+    it('não insere empresa nem vínculo diretamente (só pelas funções)', async () => {
+      await expect(
+        as(ownerA, companyA, (tx) => tx.query("insert into app.companies (name) values ('Direta')")),
+      ).rejects.toThrow(/permission denied/);
+      await expect(
+        as(ownerA, companyA, (tx) =>
+          tx.query("insert into app.memberships (company_id, user_id, role) values ($1, $2, 'owner')", [
+            companyB,
+            ownerA,
+          ]),
+        ),
+      ).rejects.toThrow(/permission denied/);
+    });
+  });
+
+  describe('papéis dentro da empresa', () => {
+    it('staff não altera a empresa; admin altera', async () => {
+      const byStaff = await as(staffA, companyA, (tx) =>
+        tx.query("update app.companies set name = 'Pelo staff' returning id"),
+      );
+      expect(byStaff).toEqual([]);
+      const byAdmin = await as(adminA, companyA, (tx) =>
+        tx.query("update app.companies set name = 'Clínica A2' returning id"),
+      );
+      expect(byAdmin).toEqual([{ id: companyA }]);
+    });
+
+    it('só o owner remove vínculos, e nunca o de um owner', async () => {
+      const temp = await createUser(db);
+      await addMember(companyA, temp, 'staff');
+      expect(
+        await as(adminA, companyA, (tx) =>
+          tx.query('delete from app.memberships where user_id = $1 returning id', [temp]),
+        ),
+      ).toEqual([]);
+      expect(
+        await as(ownerA, companyA, (tx) =>
+          tx.query('delete from app.memberships where user_id = $1 returning id', [ownerA]),
+        ),
+      ).toEqual([]);
+      const removed = await as(ownerA, companyA, (tx) =>
+        tx.query('delete from app.memberships where user_id = $1 returning id', [temp]),
+      );
+      expect(removed).toHaveLength(1);
+    });
+
+    it('membro removido perde o acesso na hora, mesmo com o claim antigo', async () => {
+      const temp = await createUser(db);
+      await addMember(companyA, temp, 'staff');
+      expect(await as(temp, companyA, (tx) => count(tx, 'select 1 from app.companies'))).toBe(1);
+      await as(ownerA, companyA, (tx) => tx.query('delete from app.memberships where user_id = $1', [temp]));
+      expect(await as(temp, companyA, (tx) => count(tx, 'select 1 from app.companies'))).toBe(0);
+    });
+  });
+
+  describe('ajuste B: auditoria só por app.write_audit', () => {
+    it('authenticated não insere em audit_log diretamente', async () => {
+      await expect(
+        as(ownerA, companyA, (tx) =>
+          tx.query(
+            "insert into app.audit_log (company_id, actor_user_id, action, target_type, target_id, trace_id) values ($1, $2, 'company.updated', 'company', $1, $3)",
+            [companyA, ownerA, TRACE],
+          ),
+        ),
+      ).rejects.toThrow(/permission denied/);
+    });
+
+    it('write_audit grava com o ator do JWT e a empresa validada pela membership', async () => {
+      await as(adminA, companyA, (tx) =>
+        tx.query("select app.write_audit('company.updated', 'company', $1, $2)", [companyA, TRACE]),
+      );
+      const rows = await as(ownerA, companyA, (tx) =>
+        tx.query<{ actor: string; company: string }>(
+          "select actor_user_id as actor, company_id as company from app.audit_log where action = 'company.updated'",
+        ),
+      );
+      expect(rows).toContainEqual({ actor: adminA, company: companyA });
+    });
+
+    it('sem membership, write_audit falha', async () => {
+      await expect(
+        as(outsider, companyA, (tx) =>
+          tx.query("select app.write_audit('company.updated', 'company', $1, $2)", [companyA, TRACE]),
+        ),
+      ).rejects.toThrow(/sem empresa atual/);
+    });
+
+    it('auditoria não é alterada nem apagada', async () => {
+      await expect(
+        as(ownerA, companyA, (tx) => tx.query("update app.audit_log set action = 'company.created'")),
+      ).rejects.toThrow(/permission denied/);
+      await expect(as(ownerA, companyA, (tx) => tx.query('delete from app.audit_log'))).rejects.toThrow(
+        /permission denied/,
+      );
+    });
+
+    it('staff não lê a auditoria; owner lê só a da própria empresa', async () => {
+      expect(await as(staffA, companyA, (tx) => count(tx, 'select 1 from app.audit_log'))).toBe(0);
+      const companies = await as(ownerA, companyA, (tx) =>
+        tx.query<{ company: string }>('select distinct company_id as company from app.audit_log'),
+      );
+      expect(companies).toEqual([{ company: companyA }]);
+    });
+  });
+
+  describe('company_id enviado pelo cliente é ignorado', () => {
+    it('create_company não recebe company_id: só nome e traceId', async () => {
+      const [row] = await db.query<{ args: string }>(
+        "select pg_get_function_identity_arguments('app.create_company'::regproc) as args",
+      );
+      expect(row?.args).toBe('p_name text, p_trace_id text');
+    });
+
+    it('criar empresa com claim de B não cria nada em B: o dono vem do sub', async () => {
+      const created = await asUser(db, { userId: outsider, companyId: companyB }, async (tx) => {
+        const [row] = await tx.query<{ id: string }>('select app.create_company($1, $2) as id', ['Clínica C', TRACE]);
+        return row?.id;
+      });
+      expect(created).not.toBe(companyB);
+      expect(await as(ownerB, companyB, (tx) => count(tx, 'select 1 from app.memberships'))).toBe(1);
+      expect(await nameOf(outsider, created ?? '')).toBe('Clínica C');
+    });
+
+    it('a primeira empresa do usuário vira a ativa; as seguintes, não', async () => {
+      const user = await createUser(db);
+      const first = await createCompany(user, 'Primeira');
+      const second = await createCompany(user, 'Segunda');
+      const rows = await as(user, first, (tx) =>
+        tx.query<{ company: string; is_default: boolean }>(
+          'select company_id as company, is_default from app.memberships where user_id = $1',
+          [user],
+        ),
+      );
+      expect(rows).toEqual([{ company: first, is_default: true }]);
+      expect(second).not.toBe(first);
+    });
+  });
+
+  describe('papéis anon e nantis_api', () => {
+    it('anon não acessa o schema app', async () => {
+      await expect(asRole(db, 'anon', (tx) => tx.query('select * from app.companies'))).rejects.toThrow(
+        /permission denied/,
+      );
+    });
+
+    it('ajuste C: nantis_api faz login, sem BYPASSRLS, NOINHERIT, membro só de authenticated', async () => {
+      const [role] = await db.query(`
+        select rolcanlogin, rolinherit, rolbypassrls, rolsuper, rolcreaterole, rolcreatedb
+        from pg_roles where rolname = 'nantis_api'`);
+      expect(role).toEqual({
+        rolcanlogin: true,
+        rolinherit: false,
+        rolbypassrls: false,
+        rolsuper: false,
+        rolcreaterole: false,
+        rolcreatedb: false,
+      });
+      const memberOf = await db.query<{ role: string }>(`
+        select r.rolname as role from pg_auth_members m
+        join pg_roles r on r.oid = m.roleid
+        where m.member = 'nantis_api'::regrole`);
+      expect(memberOf).toEqual([{ role: 'authenticated' }]);
+    });
+
+    it('ajuste C: nantis_api sem SET ROLE não tem privilégio em nada do schema app', async () => {
+      const [row] = await db.query(`
+        select
+          has_schema_privilege('nantis_api', 'app', 'USAGE') as schema_usage,
+          has_table_privilege('nantis_api', 'app.companies', 'SELECT') as companies,
+          has_table_privilege('nantis_api', 'app.memberships', 'SELECT') as memberships,
+          has_table_privilege('nantis_api', 'app.audit_log', 'SELECT') as audit_log`);
+      expect(row).toEqual({ schema_usage: false, companies: false, memberships: false, audit_log: false });
+    });
+  });
+});
+
+// Comportamento real da sessão de login da API. SET SESSION AUTHORIZATION exige superusuário, que só
+// existe no PGlite; no Postgres do CI vale a checagem de privilégios acima.
+describe.runIf(!process.env.TEST_DATABASE_URL)('ajuste C: sessão logada como nantis_api (PGlite)', () => {
+  let db: TestDatabase;
+
+  beforeAll(async () => {
+    db = await createTestDatabase();
+    await db.exec('set session authorization nantis_api');
+  });
+
+  afterAll(async () => {
+    await db.close();
+  });
+
+  it('sem SET ROLE não lê nada do schema app', async () => {
+    await expect(db.query('select * from app.companies')).rejects.toThrow(/permission denied for schema app/);
+  });
+
+  it('pode assumir authenticated, e só ele', async () => {
+    const [row] = await db.transaction(async (tx) => {
+      await tx.query('set local role authenticated');
+      return tx.query<{ role: string }>('select current_user as role');
+    });
+    expect(row).toEqual({ role: 'authenticated' });
+    for (const other of ['postgres', 'nantis_definer', 'service_role', 'supabase_auth_admin']) {
+      await expect(db.transaction((tx) => tx.query(`set local role ${other}`))).rejects.toThrow(
+        /permission denied to set role/,
+      );
+    }
+  });
+});

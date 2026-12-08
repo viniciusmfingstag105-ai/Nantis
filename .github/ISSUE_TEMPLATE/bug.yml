@@ -25,12 +25,12 @@ body:
     id: trace
     attributes:
       label: traceId / ref do erro
-      description: A referência mostrada na tela ou no log (ex.: 8f3a2c)
+      description: "A referência mostrada na tela ou no log (ex.: 8f3a2c)"
   - type: input
     id: codigo
     attributes:
       label: Código do erro
-      description: Ex.: SCHED_SLOT_TAKEN
+      description: "Ex.: SCHED_SLOT_TAKEN"
   - type: input
     id: empresa
     attributes:

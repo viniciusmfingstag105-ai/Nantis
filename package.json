@@ -3,7 +3,7 @@
   "private": true,
   "packageManager": "pnpm@9.15.0",
   "engines": {
-    "node": ">=22"
+    "node": ">=24"
   },
   "scripts": {
     "dev": "turbo run dev",
@@ -11,11 +11,15 @@
     "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
+    "format": "prettier --write \"**/*.{ts,tsx,js,mjs,cjs,json}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,js,mjs,cjs,json}\"",
     "check:markers": "node scripts/markers.mjs check",
     "report:markers": "node scripts/markers.mjs report"
   },
   "devDependencies": {
-    "turbo": "^2.0.0",
-    "typescript": "^5.6.0"
+    "@nantis/config": "workspace:*",
+    "prettier": "^3.10.1",
+    "turbo": "^2.11.13",
+    "typescript": "~6.0.3"
   }
 }

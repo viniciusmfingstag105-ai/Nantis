@@ -18,3 +18,7 @@ dumps/
 backups/
 
 .DS_Store
+
+# Gerados
+*.tsbuildinfo
+next-env.d.ts

@@ -41,6 +41,12 @@ Leia `docs/adr/` antes de mudar a arquitetura.
 8. Ferramentas da IA: esquema estrito, escopo do contato atual, sem acesso direto ao banco. A IA nunca calcula preço.
 9. Logs em JSON (pino) com `traceId` e `companyId`; mascarar telefone, e-mail, CPF e tokens.
 10. Nada de API não oficial do WhatsApp (Evolution, Baileys e similares).
+11. Logs nunca recebem texto de mensagens, nomes de pessoas ou conteúdo de conversas; apenas IDs (contactId, conversationId, companyId).
+12. Logs só pelo AppLogger: log.info/warn/debug(evento, campos) e log.error/fatal(evento, erro, campos).
+    Evento vem de events.ts; cada campo tem validador próprio em fields.ts (inclusive chaves ...Id).
+    Campo inválido é descartado em produção e lança erro em test/development.
+    Todo caminho público novo do logger entra no teste canário.
+13. Chaves primárias são UUID v7; nunca inteiros sequenciais.
 
 ## Como trabalhar
 

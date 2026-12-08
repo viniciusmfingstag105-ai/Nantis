@@ -6,3 +6,9 @@ project_id = "nantis"
 [db]
 port = 54322
 major_version = 17
+
+# Custom access token hook: coloca o claim company_id no JWT (ADR-0003). No projeto da nuvem, o
+# equivalente é ativado no painel (Authentication > Hooks).
+[auth.hook.custom_access_token]
+enabled = true
+uri = "pg-functions://postgres/app/custom_access_token_hook"

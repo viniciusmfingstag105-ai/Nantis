@@ -423,6 +423,53 @@ describe('isolamento entre empresas (RLS)', () => {
           has_schema_privilege('nantis_definer', 'app_api', 'CREATE') as create_app_api`);
       expect(schemas).toEqual({ create_app: false, create_app_api: false });
     });
+
+    it('ajuste G: o definer lê a identidade só pelos wrappers, sem nada em auth e sem herdar papel', async () => {
+      const [row] = await db.query(`
+        select
+          has_schema_privilege('nantis_definer', 'auth', 'USAGE') as definer_auth_usage,
+          (select count(*)::int from pg_auth_members where member = 'nantis_definer'::regrole) as definer_member_of,
+          has_schema_privilege('nantis_definer', 'app_identity', 'USAGE') as definer_usage,
+          has_schema_privilege('authenticated', 'app_identity', 'USAGE') as authenticated_usage,
+          has_schema_privilege('anon', 'app_identity', 'USAGE') as anon_usage,
+          has_schema_privilege('nantis_api', 'app_identity', 'USAGE') as api_usage`);
+      expect(row).toEqual({
+        definer_auth_usage: false,
+        definer_member_of: 0,
+        definer_usage: true,
+        authenticated_usage: false,
+        anon_usage: false,
+        api_usage: false,
+      });
+      // Wrappers: SECURITY DEFINER do papel que aplica as migrations (dono do schema app), search_path
+      // vazio e execução só por nantis_definer.
+      const wrappers = await db.query(`
+        select
+          p.proname as fn,
+          p.prosecdef as definer,
+          p.proowner = (select nspowner from pg_namespace where nspname = 'app') as owned_by_runner,
+          p.proconfig as config,
+          has_function_privilege('nantis_definer', p.oid, 'EXECUTE') as definer_execute,
+          has_function_privilege('authenticated', p.oid, 'EXECUTE') as authenticated_execute,
+          has_function_privilege('anon', p.oid, 'EXECUTE') as anon_execute,
+          has_function_privilege('nantis_api', p.oid, 'EXECUTE') as api_execute
+        from pg_proc p
+        where p.pronamespace = 'app_identity'::regnamespace
+        order by p.proname`);
+      const expected = {
+        definer: true,
+        owned_by_runner: true,
+        config: ['search_path=""'],
+        definer_execute: true,
+        authenticated_execute: false,
+        anon_execute: false,
+        api_execute: false,
+      };
+      expect(wrappers).toEqual([
+        { fn: 'jwt', ...expected },
+        { fn: 'uid', ...expected },
+      ]);
+    });
   });
 
   describe('company_id enviado pelo cliente é ignorado', () => {

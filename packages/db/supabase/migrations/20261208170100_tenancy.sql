@@ -8,7 +8,7 @@
 --     auth.jwt(). Nenhuma função recebe company_id do cliente.
 --   - Identidade = auth.uid(), a mesma que o Supabase usa no RLS. Vínculo, auditoria e políticas
 --     leem o usuário só por ela, para nunca divergirem (auth.uid() lê request.jwt.claim.sub, legado,
---     antes de request.jwt.claims).
+--     antes de request.jwt.claims). As funções do nantis_definer chegam nela por app_identity.
 --   - O claim só vale com membership no banco: app.current_company_id() devolve null se o usuário
 --     não for (ou deixou de ser) membro da empresa do claim.
 --   - RLS ligado e forçado em todas as tabelas. Sem política, nada passa.
@@ -162,6 +162,40 @@ create trigger audit_log_reject_truncate before truncate on app.audit_log
   for each statement execute function app.reject_audit_mutation();
 
 -- ---------------------------------------------------------------------------------------------
+-- app_identity: a identidade para as funções do nantis_definer
+-- ---------------------------------------------------------------------------------------------
+-- nantis_definer não recebe nada no schema auth (no Supabase, quem aplica a migration nem pode
+-- conceder) e não herda authenticated. Lê auth.uid()/auth.jwt() por estes wrappers, donos de quem
+-- aplica a migration (postgres no Supabase), que só repassam o valor: a precedência de claims do
+-- Supabase (request.jwt.claim.sub antes de request.jwt.claims) continua a mesma.
+create schema app_identity;
+revoke all on schema app_identity from public;
+
+create function app_identity.uid()
+returns uuid
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select auth.uid();
+$$;
+
+create function app_identity.jwt()
+returns jsonb
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select auth.jwt();
+$$;
+
+revoke all on function app_identity.uid(), app_identity.jwt() from public;
+grant usage on schema app_identity to nantis_definer;
+grant execute on function app_identity.uid(), app_identity.jwt() to nantis_definer;
+
+-- ---------------------------------------------------------------------------------------------
 -- Funções SECURITY DEFINER (dono: nantis_definer)
 -- ---------------------------------------------------------------------------------------------
 -- SECURITY: empresa atual = claim company_id, só se o usuário for membro dela agora.
@@ -174,8 +208,8 @@ set search_path = ''
 as $$
   select m.company_id
   from app.memberships m
-  where m.user_id = auth.uid()
-    and m.company_id = nullif(auth.jwt() ->> 'company_id', '')::uuid;
+  where m.user_id = app_identity.uid()
+    and m.company_id = nullif(app_identity.jwt() ->> 'company_id', '')::uuid;
 $$;
 
 -- SECURITY: papel do usuário na empresa atual (null sem membership).
@@ -188,8 +222,8 @@ set search_path = ''
 as $$
   select m.role
   from app.memberships m
-  where m.user_id = auth.uid()
-    and m.company_id = nullif(auth.jwt() ->> 'company_id', '')::uuid;
+  where m.user_id = app_identity.uid()
+    and m.company_id = nullif(app_identity.jwt() ->> 'company_id', '')::uuid;
 $$;
 
 -- SECURITY: cria a empresa e torna o usuário do JWT owner, na mesma transação, com auditoria.
@@ -202,7 +236,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_user uuid := auth.uid();
+  v_user uuid := app_identity.uid();
   v_company uuid := app.uuid_generate_v7();
 begin
   if v_user is null then
@@ -238,7 +272,7 @@ begin
     raise exception 'sem empresa atual' using errcode = 'insufficient_privilege';
   end if;
   insert into app.audit_log (company_id, actor_user_id, action, target_type, target_id, trace_id)
-  values (v_company, auth.uid(), p_action, p_target_type, p_target_id, p_trace_id);
+  values (v_company, app_identity.uid(), p_action, p_target_type, p_target_id, p_trace_id);
 end;
 $$;
 
@@ -344,10 +378,8 @@ grant delete on app.memberships to authenticated;
 grant select on app.memberships to nantis_definer;
 grant insert on app.companies, app.memberships, app.audit_log to nantis_definer;
 
--- nantis_definer: só o que as funções SECURITY DEFINER usam (ler vínculos, inserir, gerar id e ler
--- a identidade). Nada de UPDATE, DELETE ou leitura de companies/audit_log.
-grant usage on schema auth to nantis_definer;
-grant execute on function auth.uid(), auth.jwt() to nantis_definer;
+-- nantis_definer: só o que as funções SECURITY DEFINER usam (ler vínculos, inserir, gerar id; a
+-- identidade vem de app_identity). Nada de UPDATE, DELETE, leitura de companies/audit_log ou schema auth.
 grant execute on function app.uuid_generate_v7() to nantis_definer;
 grant execute on function
   app.current_company_id(),

@@ -4,8 +4,11 @@
 -- SECURITY: este arquivo define o isolamento entre empresas. Mudanças exigem revisão do outro agente.
 --
 -- Modelo de acesso:
---   - O company_id vem SÓ do claim `company_id` do JWT (custom access token hook), lido em
---     request.jwt.claims. Nenhuma função recebe company_id do cliente.
+--   - O company_id vem SÓ do claim `company_id` do JWT (custom access token hook), lido por
+--     auth.jwt(). Nenhuma função recebe company_id do cliente.
+--   - Identidade = auth.uid(), a mesma que o Supabase usa no RLS. Vínculo, auditoria e políticas
+--     leem o usuário só por ela, para nunca divergirem (auth.uid() lê request.jwt.claim.sub, legado,
+--     antes de request.jwt.claims).
 --   - O claim só vale com membership no banco: app.current_company_id() devolve null se o usuário
 --     não for (ou deixou de ser) membro da empresa do claim.
 --   - RLS ligado e forçado em todas as tabelas. Sem política, nada passa.
@@ -120,29 +123,6 @@ create trigger audit_log_reject_truncate before truncate on app.audit_log
   for each statement execute function app.reject_audit_mutation();
 
 -- ---------------------------------------------------------------------------------------------
--- Leitura dos claims (SECURITY INVOKER)
--- ---------------------------------------------------------------------------------------------
--- request.jwt.claims é preenchido pela API (TenantDb), já com o JWT verificado. Mesmo formato do
--- PostgREST e de auth.jwt(); lido aqui para as funções não dependerem do schema auth.
-create function app.jwt_claims()
-returns jsonb
-language sql
-stable
-set search_path = ''
-as $$
-  select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb;
-$$;
-
-create function app.current_user_id()
-returns uuid
-language sql
-stable
-set search_path = ''
-as $$
-  select nullif(app.jwt_claims() ->> 'sub', '')::uuid;
-$$;
-
--- ---------------------------------------------------------------------------------------------
 -- Funções SECURITY DEFINER (dono: nantis_definer)
 -- ---------------------------------------------------------------------------------------------
 -- SECURITY: empresa atual = claim company_id, só se o usuário for membro dela agora.
@@ -155,8 +135,8 @@ set search_path = ''
 as $$
   select m.company_id
   from app.memberships m
-  where m.user_id = app.current_user_id()
-    and m.company_id = nullif(app.jwt_claims() ->> 'company_id', '')::uuid;
+  where m.user_id = auth.uid()
+    and m.company_id = nullif(auth.jwt() ->> 'company_id', '')::uuid;
 $$;
 
 -- SECURITY: papel do usuário na empresa atual (null sem membership).
@@ -169,12 +149,12 @@ set search_path = ''
 as $$
   select m.role
   from app.memberships m
-  where m.user_id = app.current_user_id()
-    and m.company_id = nullif(app.jwt_claims() ->> 'company_id', '')::uuid;
+  where m.user_id = auth.uid()
+    and m.company_id = nullif(auth.jwt() ->> 'company_id', '')::uuid;
 $$;
 
 -- SECURITY: cria a empresa e torna o usuário do JWT owner, na mesma transação, com auditoria.
--- Não recebe company_id nem user_id: o dono vem do claim `sub`. A primeira empresa vira a ativa.
+-- Não recebe company_id nem user_id: o dono é auth.uid(). A primeira empresa vira a ativa.
 create function app.create_company(p_name text, p_trace_id text)
 returns uuid
 language plpgsql
@@ -183,7 +163,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_user uuid := app.current_user_id();
+  v_user uuid := auth.uid();
   v_company uuid := app.uuid_generate_v7();
 begin
   if v_user is null then
@@ -203,7 +183,7 @@ begin
 end;
 $$;
 
--- SECURITY: única forma de gravar auditoria fora de create_company. Ator = sub do JWT; empresa =
+-- SECURITY: única forma de gravar auditoria fora de create_company. Ator = auth.uid(); empresa =
 -- app.current_company_id() (exige membership). Chamada na mesma transação da ação auditada.
 create function app.write_audit(p_action text, p_target_type text, p_target_id uuid, p_trace_id text)
 returns void
@@ -219,7 +199,7 @@ begin
     raise exception 'sem empresa atual' using errcode = 'insufficient_privilege';
   end if;
   insert into app.audit_log (company_id, actor_user_id, action, target_type, target_id, trace_id)
-  values (v_company, app.current_user_id(), p_action, p_target_type, p_target_id, p_trace_id);
+  values (v_company, auth.uid(), p_action, p_target_type, p_target_id, p_trace_id);
 end;
 $$;
 
@@ -312,7 +292,10 @@ grant delete on app.memberships to authenticated;
 grant select on app.memberships to nantis_definer;
 grant insert on app.companies, app.memberships, app.audit_log to nantis_definer;
 
-grant execute on function app.jwt_claims(), app.current_user_id() to authenticated, nantis_definer;
+-- nantis_definer: só o que as funções SECURITY DEFINER usam (ler vínculos, inserir, gerar id e ler
+-- a identidade). Nada de UPDATE, DELETE ou leitura de companies/audit_log.
+grant usage on schema auth to nantis_definer;
+grant execute on function auth.uid(), auth.jwt() to nantis_definer;
 grant execute on function app.uuid_generate_v7() to nantis_definer;
 grant execute on function
   app.current_company_id(),

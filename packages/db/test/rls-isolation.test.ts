@@ -361,6 +361,65 @@ describe('isolamento entre empresas (RLS)', () => {
     });
   });
 
+  // No Supabase, auth.uid() lê request.jwt.claim.sub (legado) antes de request.jwt.claims. Se as
+  // funções lessem a identidade por outro caminho, vínculo, auditoria e RLS poderiam divergir.
+  describe('ajuste C: vínculo, auditoria e RLS com a mesma identidade, auth.uid()', () => {
+    const withLegacySub = <T>(userId: string, legacySub: string, fn: (tx: Queryable) => Promise<T>) =>
+      as(userId, companyA, async (tx) => {
+        await tx.query(`select set_config('request.jwt.claim.sub', $1, true)`, [legacySub]);
+        return fn(tx);
+      });
+
+    it('create_company: o owner e o ator da auditoria são auth.uid()', async () => {
+      const legacy = await createUser(db);
+      const row = await withLegacySub(outsider, legacy, async (tx) => {
+        const [created] = await tx.query<{ id: string; uid: string }>(
+          "select app.create_company('Clínica L', $1) as id, auth.uid() as uid",
+          [TRACE],
+        );
+        return created;
+      });
+      expect(row?.uid).toBe(legacy);
+      const seen = await as(legacy, row?.id ?? null, async (tx) => ({
+        members: await tx.query('select user_id, role from app.memberships'),
+        actors: await tx.query('select actor_user_id from app.audit_log'),
+      }));
+      expect(seen).toEqual({
+        members: [{ user_id: legacy, role: 'owner' }],
+        actors: [{ actor_user_id: legacy }],
+      });
+    });
+
+    it('write_audit: a membership conferida e o ator são auth.uid()', async () => {
+      await withLegacySub(staffA, adminA, (tx) =>
+        tx.query("select app.write_audit('company.updated', 'company', $1, $2)", [companyA, TRACE]),
+      );
+      const actors = await as(ownerA, companyA, (tx) =>
+        tx.query("select actor_user_id from app.audit_log where action = 'company.updated'"),
+      );
+      expect(actors).toEqual([{ actor_user_id: adminA }]);
+    });
+
+    it('nantis_definer tem só o mínimo: ler vínculos e inserir', async () => {
+      const grants = await db.query(`
+        select c.relname as table, a.privilege_type as privilege
+        from pg_class c, aclexplode(c.relacl) a
+        where c.relnamespace = 'app'::regnamespace and a.grantee = 'nantis_definer'::regrole
+        order by 1, 2`);
+      expect(grants).toEqual([
+        { table: 'audit_log', privilege: 'INSERT' },
+        { table: 'companies', privilege: 'INSERT' },
+        { table: 'memberships', privilege: 'INSERT' },
+        { table: 'memberships', privilege: 'SELECT' },
+      ]);
+      const [fns] = await db.query(`
+        select
+          to_regproc('app.jwt_claims') is null as no_jwt_claims,
+          to_regproc('app.current_user_id') is null as no_current_user_id`);
+      expect(fns).toEqual({ no_jwt_claims: true, no_current_user_id: true });
+    });
+  });
+
   describe('company_id enviado pelo cliente é ignorado', () => {
     it('create_company não recebe company_id: só nome e traceId', async () => {
       const [row] = await db.query<{ args: string }>(

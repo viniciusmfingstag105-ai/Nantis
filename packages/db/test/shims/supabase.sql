@@ -20,13 +20,25 @@ create table auth.users (
   created_at timestamptz not null default now()
 );
 
+-- Mesma definição do Supabase: as chaves legadas (request.jwt.claim e request.jwt.claim.sub) têm
+-- precedência sobre request.jwt.claims.
 create function auth.jwt() returns jsonb
 language sql stable
-as $$ select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb $$;
+as $$
+  select coalesce(
+    nullif(current_setting('request.jwt.claim', true), ''),
+    nullif(current_setting('request.jwt.claims', true), '')
+  )::jsonb
+$$;
 
 create function auth.uid() returns uuid
 language sql stable
-as $$ select nullif(auth.jwt() ->> 'sub', '')::uuid $$;
+as $$
+  select coalesce(
+    nullif(current_setting('request.jwt.claim.sub', true), ''),
+    (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')
+  )::uuid
+$$;
 
 grant usage on schema auth to anon, authenticated, service_role, supabase_auth_admin;
 grant execute on function auth.jwt(), auth.uid() to anon, authenticated, service_role;

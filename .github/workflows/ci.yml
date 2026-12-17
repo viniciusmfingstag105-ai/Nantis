@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # Histórico completo: check:migrations compara com a base do PR.
+          # Histórico completo: check:migrations compara com a base do PR ou o before do push.
           fetch-depth: 0
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -39,10 +39,12 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:markers
-      # Migration já existente nunca muda (ADR-0003).
+      # Migration já existente nunca muda (ADR-0003). Base: no PR, a base do PR; no push para a main, o
+      # commit anterior ao push (github.event.before), não origin/main, que ali já é o próprio HEAD.
+      # Base ausente (ex.: force push que some com o before) faz o passo falhar.
       - run: pnpm check:migrations
         env:
-          MIGRATIONS_BASE_REF: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+          MIGRATIONS_BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
       - run: pnpm format:check
       - run: pnpm lint
       - run: pnpm typecheck

@@ -2,20 +2,22 @@
 /**
  * Garante que migrations já existentes nunca mudam (regra da Etapa 1, ADR-0003).
  *
- * Uso: node scripts/check-migrations.mjs [ref-base]   (padrão: MIGRATIONS_BASE_REF ou origin/main)
+ * Uso: node scripts/check-migrations.mjs [ref-base]   (padrão: MIGRATIONS_BASE_REF ou, fora do CI, origin/main)
  * Regras:
  *   - Toda migration em packages/db/supabase/migrations segue AAAAMMDDHHMMSS_nome.sql.
  *   - Comparado à base (merge-base com HEAD, incluindo mudanças não commitadas), nenhuma migration
  *     existente pode ser alterada, apagada ou renomeada. Mudança = migration nova.
  *   - Migration nova precisa vir depois (em ordem) de todas as que já existem na base.
- * Sem a ref de base (ex.: clone raso), avisa e não bloqueia; o CI busca o histórico completo.
+ * Sem a ref de base: localmente (ex.: clone raso) só avisa; no CI (CI=true) falha, porque passar sem
+ * comparar seria aprovar sem verificar. No CI a base vem sempre de MIGRATIONS_BASE_REF (ci.yml).
  */
 import { execFileSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 
 const DIR = 'packages/db/supabase/migrations';
 const NAME = /^\d{14}_[a-z0-9_]+\.sql$/;
-const base = process.argv[2] ?? process.env.MIGRATIONS_BASE_REF ?? 'origin/main';
+const inCi = process.env.CI === 'true';
+const base = process.argv[2] || process.env.MIGRATIONS_BASE_REF || (inCi ? '' : 'origin/main');
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 const lines = (text) => text.split('\n').filter(Boolean);
 const errors = [];
@@ -27,9 +29,14 @@ for (const name of current) {
 
 let mergeBase = '';
 try {
-  mergeBase = git('merge-base', base, 'HEAD');
+  if (base) mergeBase = git('merge-base', base, 'HEAD');
 } catch {
-  process.stdout.write(`check-migrations: ref de base "${base}" não encontrada; imutabilidade não verificada.\n`);
+  mergeBase = '';
+}
+if (!mergeBase) {
+  const reason = base ? `ref de base "${base}" não encontrada` : 'MIGRATIONS_BASE_REF não definida';
+  if (inCi) errors.push(`${reason}: no CI a imutabilidade tem de ser verificada`);
+  else process.stdout.write(`check-migrations: ${reason}; imutabilidade não verificada.\n`);
 }
 
 if (mergeBase) {

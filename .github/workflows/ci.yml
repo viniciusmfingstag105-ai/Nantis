@@ -29,6 +29,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Histórico completo: check:migrations compara com a base do PR ou o before do push.
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -36,11 +39,47 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:markers
+      # Migration já existente nunca muda (ADR-0003). Base: no PR, a base do PR; no push para a main, o
+      # commit anterior ao push (github.event.before), não origin/main, que ali já é o próprio HEAD.
+      # No push, a base é comparada direto e precisa ser ancestral do HEAD: force push falha.
+      # Base ausente também faz o passo falhar.
+      - run: pnpm check:migrations
+        env:
+          MIGRATIONS_BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          MIGRATIONS_DIRECT_BASE: ${{ github.event_name == 'push' }}
       - run: pnpm format:check
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
-      # Quando o banco de teste existir, adicione aqui:
-      # - run: pnpm test:isolation   # teste de isolamento entre empresas (bloqueante)
+      # Teste de isolamento entre empresas (bloqueante), no PGlite.
+      - run: pnpm test:isolation
+      # Quando as skills existirem, adicione aqui:
       # - run: pnpm test:ai-adversarial  # suíte adversarial das skills (bloqueante)
       - run: pnpm audit --audit-level=high
+
+  banco-supabase:
+    name: Testes do banco no Postgres real do Supabase
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Versão fixa: o job só muda quando o projeto muda. Atualize de propósito, num commit próprio.
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 3.7.0
+      # Sobe só o Postgres do Supabase (imagem real: papéis, schema auth) e aplica as migrations.
+      - run: supabase db start --workdir packages/db
+      # Mesma suíte do PGlite, contra o banco real: pega diferenças entre o shim e o Supabase.
+      # Credenciais padrão do banco local e descartável do CLI; não é segredo.
+      - run: pnpm --filter @nantis/db test
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
+          # O hook é chamado como supabase_auth_admin, o papel com que o Supabase Auth o executa.
+          TEST_AUTH_DATABASE_URL: postgresql://supabase_auth_admin:postgres@127.0.0.1:54322/postgres
+      - if: always()
+        run: supabase stop --workdir packages/db --no-backup

@@ -41,10 +41,12 @@ jobs:
       - run: pnpm check:markers
       # Migration já existente nunca muda (ADR-0003). Base: no PR, a base do PR; no push para a main, o
       # commit anterior ao push (github.event.before), não origin/main, que ali já é o próprio HEAD.
-      # Base ausente (ex.: force push que some com o before) faz o passo falhar.
+      # No push, a base é comparada direto e precisa ser ancestral do HEAD: force push falha.
+      # Base ausente também faz o passo falhar.
       - run: pnpm check:migrations
         env:
           MIGRATIONS_BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          MIGRATIONS_DIRECT_BASE: ${{ github.event_name == 'push' }}
       - run: pnpm format:check
       - run: pnpm lint
       - run: pnpm typecheck

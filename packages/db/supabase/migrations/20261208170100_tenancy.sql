@@ -23,7 +23,13 @@
 -- nantis_api: login da API. Sem BYPASSRLS, NOINHERIT (não herda os privilégios de authenticated):
 --   sem `SET ROLE authenticated` não lê nada de `app`. Sem senha aqui: a senha é definida no painel
 --   do Supabase e fica só na DATABASE_URL do .env.
+--
+-- Papel que já existe (outro ambiente, criação manual) só é aceito se for igual ao que seria criado:
+-- mesmos atributos, membro de nenhum papel (nantis_api: só de authenticated, sem herdar e sem ADMIN)
+-- e concedido a ninguém além de quem aplica a migration. Senão a migration falha e diz o porquê.
 do $$
+declare
+  v_problems text;
 begin
   if not exists (select 1 from pg_roles where rolname = 'nantis_definer') then
     create role nantis_definer nologin noinherit nobypassrls;
@@ -31,18 +37,51 @@ begin
   if not exists (select 1 from pg_roles where rolname = 'nantis_api') then
     create role nantis_api login noinherit nobypassrls;
   end if;
-  if exists (
-    select 1 from pg_roles
-    where rolname in ('nantis_definer', 'nantis_api')
-      and (rolsuper or rolbypassrls or rolinherit or rolcreaterole or rolcreatedb or rolreplication)
-  ) then
-    raise exception 'nantis_definer ou nantis_api já existe com atributos acima do permitido';
+
+  select string_agg(problem, '; ' order by problem)
+  into v_problems
+  from (
+    select r.rolname || ': ' || a.attribute as problem
+    from pg_roles r
+    cross join lateral (values
+      (case when r.rolsuper then 'SUPERUSER' end),
+      (case when r.rolbypassrls then 'BYPASSRLS' end),
+      (case when r.rolinherit then 'INHERIT' end),
+      (case when r.rolcreaterole then 'CREATEROLE' end),
+      (case when r.rolcreatedb then 'CREATEDB' end),
+      (case when r.rolreplication then 'REPLICATION' end),
+      (case when r.rolname = 'nantis_definer' and r.rolcanlogin then 'LOGIN' end),
+      (case when r.rolname = 'nantis_api' and not r.rolcanlogin then 'NOLOGIN' end)
+    ) as a(attribute)
+    where r.rolname in ('nantis_definer', 'nantis_api') and a.attribute is not null
+    union all
+    -- O que eles podem virar.
+    select m.member::regrole::text || ': membro de ' || m.roleid::regrole::text
+    from pg_auth_members m
+    where m.member in ('nantis_definer'::regrole, 'nantis_api'::regrole)
+      and not (
+        m.member = 'nantis_api'::regrole
+        and m.roleid = 'authenticated'::regrole
+        and m.set_option and not m.inherit_option and not m.admin_option
+      )
+    union all
+    -- Quem pode virar eles.
+    select m.roleid::regrole::text || ': concedido a ' || m.member::regrole::text
+    from pg_auth_members m
+    where m.roleid in ('nantis_definer'::regrole, 'nantis_api'::regrole)
+      and m.member <> current_user::regrole
+  ) problems;
+
+  if v_problems is not null then
+    raise exception 'papéis preexistentes incompatíveis: %', v_problems
+      using errcode = 'object_not_in_prerequisite_state';
   end if;
 end
 $$;
 
--- A API só pode trocar para authenticated (SET ROLE); NOINHERIT impede herdar os privilégios dele.
-grant authenticated to nantis_api;
+-- A API só pode trocar para authenticated (SET ROLE) e não herda os privilégios dele. Explícito, para
+-- não depender do atributo NOINHERIT do papel.
+grant authenticated to nantis_api with inherit false, set true;
 -- Quem aplica as migrations precisa poder transferir a posse das funções para nantis_definer.
 grant nantis_definer to current_user;
 

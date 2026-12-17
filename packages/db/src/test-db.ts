@@ -51,13 +51,15 @@ export function migrationFiles(): string[] {
  * Supabase e só aplica as migrations se o schema `app` ainda não existir.
  * Segurança: a URL vem do ambiente do teste, nunca de arquivo; o banco é descartável.
  *
- * @param options `url` substitui `TEST_DATABASE_URL`
+ * @param options `url` substitui `TEST_DATABASE_URL`; `migrate: false` (só PGlite) para no shim, para
+ *   testes que aplicam as migrations por conta própria
  * @returns o banco pronto
  */
-export async function createTestDatabase(options: { url?: string } = {}): Promise<TestDatabase> {
+export async function createTestDatabase(options: { url?: string; migrate?: boolean } = {}): Promise<TestDatabase> {
   const url = options.url ?? process.env.TEST_DATABASE_URL;
   const db = url ? await connectPostgres(url) : createPglite();
   if (db.kind === 'pglite') await db.exec(readFileSync(SHIM_FILE, 'utf8'));
+  if (db.kind === 'pglite' && options.migrate === false) return db;
   const [schema] = await db.query<{ exists: boolean }>(`select to_regnamespace('app') is not null as exists`);
   if (db.kind === 'pglite' || !schema?.exists) {
     for (const name of migrationFiles()) await db.exec(readFileSync(new URL(name, MIGRATIONS_DIR), 'utf8'));
@@ -179,6 +181,16 @@ async function connectPostgres(url: string): Promise<TestDatabase> {
     },
     close: () => client.end(),
   };
+}
+
+/**
+ * Lê o SQL de uma migration.
+ *
+ * @param name nome do arquivo, como em `migrationFiles()`
+ * @returns o conteúdo do arquivo
+ */
+export function migrationSql(name: string): string {
+  return readFileSync(new URL(name, MIGRATIONS_DIR), 'utf8');
 }
 
 /** Caminho absoluto da pasta de migrations (para scripts e testes). */

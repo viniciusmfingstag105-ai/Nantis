@@ -271,13 +271,9 @@ describe('isolamento entre empresas (RLS)', () => {
       return rows;
     };
 
-    // Membro de A e de B: o claim ativo decide. Owner nas duas, para UPDATE e DELETE valerem em B.
-    const DUAL_CASES = RLS_CASES.filter(
-      ({ table, op }) =>
-        (table === 'companies' && (op === 'select' || op === 'update')) || (table === 'memberships' && op === 'delete'),
-    );
-
-    it.each(DUAL_CASES)(
+    // Membro de A e de B: o claim ativo decide, em todas as operações filtradas pelo RLS (SELECT nas três
+    // tabelas, UPDATE da empresa, DELETE de vínculo). Owner nas duas, para todas valerem em B.
+    it.each(RLS_CASES)(
       '$op em $table de B: membro de A e B com claim ativo de A não alcança; com claim de B, alcança',
       async ({ table, op }) => {
         const dual = await createUser(db);
@@ -289,6 +285,27 @@ describe('isolamento entre empresas (RLS)', () => {
         expect((await dryRun(dual, companyB, SQL[table][op], [companyB])).length).toBeGreaterThan(0);
       },
     );
+
+    // Papéis diferentes em cada empresa: o papel é o da empresa do claim, nunca o maior entre elas.
+    it('owner em A e staff em B: com claim de B, vale staff (não altera B nem apaga vínculos de B)', async () => {
+      const mixed = await createUser(db);
+      await addMember(companyA, mixed, 'owner');
+      await addMember(companyB, mixed, 'staff');
+      const roleWith = (companyId: string) =>
+        as(mixed, companyId, async (tx) => {
+          const [row] = await tx.query<{ role: string }>('select app.current_member_role()::text as role');
+          return row?.role;
+        });
+      expect(await roleWith(companyA)).toBe('owner');
+      expect(await roleWith(companyB)).toBe('staff');
+      // Controle: em A, como owner, alcança.
+      expect(await dryRun(mixed, companyA, SQL.companies.update, [companyA])).toHaveLength(1);
+      expect((await dryRun(mixed, companyA, SQL.memberships.delete, [companyA])).length).toBeGreaterThan(0);
+      const before = await snapshotB();
+      expect(await as(mixed, companyB, (tx) => tx.query(SQL.companies.update, [companyB]))).toEqual([]);
+      expect(await as(mixed, companyB, (tx) => tx.query(SQL.memberships.delete, [companyB]))).toEqual([]);
+      expect(await snapshotB()).toEqual(before);
+    });
 
     // Removido: owner no DELETE de vínculos (só o owner apagaria; com admin o zero não provaria nada),
     // admin no resto. Nenhuma política remove um owner, então o teste remove pela conexão do teste e

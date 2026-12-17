@@ -110,7 +110,6 @@ describe('isolamento entre empresas (RLS)', () => {
         'create_company',
         'current_company_id',
         'current_member_role',
-        'membership_in_other_company',
         'write_audit',
       ]);
       for (const row of rows) expect(row).toMatchObject({ owner: 'nantis_definer', bypass: false });
@@ -488,14 +487,69 @@ describe('isolamento entre empresas (RLS)', () => {
           has_table_privilege('nantis_api', 'app.audit_log', 'SELECT') as audit_log`);
       expect(row).toEqual({ schema_usage: false, companies: false, memberships: false, audit_log: false });
     });
+
+    it('ajuste E: membership_in_other_company fica em app_api, executável só por nantis_api', async () => {
+      const fn = `'app_api.membership_in_other_company(uuid)'`;
+      const [row] = await db.query(`
+        select
+          to_regprocedure('app.membership_in_other_company(uuid)') is null as gone_from_app,
+          (select r.rolname from pg_proc p join pg_roles r on r.oid = p.proowner
+           where p.oid = to_regprocedure(${fn})) as owner,
+          (select prosecdef from pg_proc where oid = to_regprocedure(${fn})) as definer,
+          has_schema_privilege('nantis_api', 'app_api', 'USAGE') as api_usage,
+          has_function_privilege('nantis_api', ${fn}, 'EXECUTE') as api_execute,
+          has_schema_privilege('authenticated', 'app_api', 'USAGE') as authenticated_usage,
+          has_function_privilege('authenticated', ${fn}, 'EXECUTE') as authenticated_execute,
+          has_function_privilege('anon', ${fn}, 'EXECUTE') as anon_execute,
+          has_function_privilege('supabase_auth_admin', ${fn}, 'EXECUTE') as auth_admin_execute`);
+      expect(row).toEqual({
+        gone_from_app: true,
+        owner: 'nantis_definer',
+        definer: true,
+        api_usage: true,
+        api_execute: true,
+        authenticated_usage: false,
+        authenticated_execute: false,
+        anon_execute: false,
+        auth_admin_execute: false,
+      });
+    });
+
+    it('ajuste E: authenticated não chama app_api.membership_in_other_company', async () => {
+      await expect(
+        as(ownerA, companyA, (tx) => tx.query('select app_api.membership_in_other_company($1)', [crypto.randomUUID()])),
+      ).rejects.toThrow(/permission denied for schema app_api/);
+    });
   });
 });
 
 // Comportamento real da sessão de login da API. SET SESSION AUTHORIZATION exige superusuário, que só
 // existe no PGlite; no Postgres do CI vale a checagem de privilégios acima.
 describe.runIf(!process.env.TEST_DATABASE_URL)('ajuste C: sessão logada como nantis_api (PGlite)', () => {
+  let userA: string;
+  let companyA: string;
+  let membershipA: string;
+  let membershipB: string;
+
   // Mesmo banco do arquivo; a sessão volta ao superusuário no fim, para não vazar para outro bloco.
+  // Fixtures antes de trocar a sessão: nantis_api não grava em auth.users.
   beforeAll(async () => {
+    await resetDatabase(db);
+    const userB = await createUser(db);
+    userA = await createUser(db);
+    const create = async (userId: string) => {
+      const [created] = await asUser(db, { userId }, (tx) =>
+        tx.query<{ id: string }>("select app.create_company('Clínica', $1) as id", [TRACE]),
+      );
+      const [row] = await db.query<{ company: string; membership: string }>(
+        'select company_id as company, id as membership from app.memberships where company_id = $1',
+        [created?.id],
+      );
+      if (!row) throw new Error('empresa não criada');
+      return row;
+    };
+    ({ company: companyA, membership: membershipA } = await create(userA));
+    ({ membership: membershipB } = await create(userB));
     await db.exec('set session authorization nantis_api');
   });
 
@@ -518,5 +572,27 @@ describe.runIf(!process.env.TEST_DATABASE_URL)('ajuste C: sessão logada como na
         /permission denied to set role/,
       );
     }
+  });
+
+  // A API consulta antes do SET ROLE, com os claims do JWT já verificado na transação.
+  const otherCompany = (membershipId: string, setRole = false) =>
+    db.transaction(async (tx) => {
+      const claims = { sub: userA, role: 'authenticated', company_id: companyA };
+      await tx.query(`select set_config('request.jwt.claims', $1, true)`, [JSON.stringify(claims)]);
+      if (setRole) await tx.query('set local role authenticated');
+      const [row] = await tx.query<{ other: boolean }>('select app_api.membership_in_other_company($1) as other', [
+        membershipId,
+      ]);
+      return row?.other;
+    });
+
+  it('ajuste E: antes do SET ROLE, diz se o vínculo é de outra empresa', async () => {
+    expect(await otherCompany(membershipB)).toBe(true);
+    expect(await otherCompany(membershipA)).toBe(false);
+    expect(await otherCompany(crypto.randomUUID())).toBe(false);
+  });
+
+  it('ajuste E: depois do SET ROLE authenticated, não executa mais', async () => {
+    await expect(otherCompany(membershipB, true)).rejects.toThrow(/permission denied for schema app_api/);
   });
 });

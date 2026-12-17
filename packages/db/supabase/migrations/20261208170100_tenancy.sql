@@ -242,10 +242,19 @@ begin
 end;
 $$;
 
+-- ---------------------------------------------------------------------------------------------
+-- app_api: funções só da API (nantis_api), chamadas ANTES do SET ROLE authenticated
+-- ---------------------------------------------------------------------------------------------
+-- Schema separado: nantis_api não tem nada em `app` e authenticated não tem nada aqui. Fora do
+-- PostgREST, como `app`.
+create schema app_api;
+revoke all on schema app_api from public;
+
 -- SECURITY: diz se o vínculo existe em OUTRA empresa, para a API registrar TENANT_MISMATCH (evento
--- de segurança) em vez de NOT_FOUND. A resposta HTTP é idêntica nos dois casos; o schema app não é
--- exposto pelo PostgREST, então só a API consulta.
-create function app.membership_in_other_company(p_membership_id uuid)
+-- de segurança) em vez de NOT_FOUND. A resposta HTTP é idêntica nos dois casos. Só nantis_api executa,
+-- antes do SET ROLE e com os claims do JWT verificado já na transação: um usuário (authenticated) não
+-- consegue sondar ids de outras empresas.
+create function app_api.membership_in_other_company(p_membership_id uuid)
 returns boolean
 language sql
 stable
@@ -263,7 +272,7 @@ alter function app.current_company_id() owner to nantis_definer;
 alter function app.current_member_role() owner to nantis_definer;
 alter function app.create_company(text, text) owner to nantis_definer;
 alter function app.write_audit(text, text, uuid, text) owner to nantis_definer;
-alter function app.membership_in_other_company(uuid) owner to nantis_definer;
+alter function app_api.membership_in_other_company(uuid) owner to nantis_definer;
 
 -- ---------------------------------------------------------------------------------------------
 -- RLS: ligado e forçado; sem política, nada passa
@@ -340,6 +349,9 @@ grant execute on function
   app.current_company_id(),
   app.current_member_role(),
   app.create_company(text, text),
-  app.write_audit(text, text, uuid, text),
-  app.membership_in_other_company(uuid)
+  app.write_audit(text, text, uuid, text)
 to authenticated;
+
+revoke all on function app_api.membership_in_other_company(uuid) from public;
+grant usage on schema app_api to nantis_api;
+grant execute on function app_api.membership_in_other_company(uuid) to nantis_api;

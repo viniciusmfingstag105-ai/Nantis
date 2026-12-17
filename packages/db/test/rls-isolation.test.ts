@@ -174,6 +174,103 @@ describe('isolamento entre empresas (RLS)', () => {
     });
   });
 
+  // Matriz completa: toda operação em toda tabela, contra a outra empresa, com claim próprio e forjado,
+  // por membro removido e por anon. `rls` = a operação é permitida pela ACL e a política filtra
+  // (0 linhas); `acl` = nem a ACL permite (permission denied), inclusive na própria empresa.
+  describe('matriz SELECT/INSERT/UPDATE/DELETE × companies/memberships/audit_log', () => {
+    type Op = 'select' | 'insert' | 'update' | 'delete';
+    type Table = 'companies' | 'memberships' | 'audit_log';
+    type Expected = 'rls' | 'acl';
+
+    // Toda consulta recebe a empresa-alvo em $1.
+    const SQL: Record<Table, Record<Op, string>> = {
+      companies: {
+        select: 'select id from app.companies where id = $1',
+        insert: "insert into app.companies (name) select 'Invadida' where $1::uuid is not null returning id",
+        update: "update app.companies set name = 'Invadida' where id = $1 returning id",
+        delete: 'delete from app.companies where id = $1 returning id',
+      },
+      memberships: {
+        select: 'select id from app.memberships where company_id = $1',
+        insert: "insert into app.memberships (company_id, user_id, role) values ($1, auth.uid(), 'owner') returning id",
+        update: "update app.memberships set role = 'owner' where company_id = $1 returning id",
+        delete: "delete from app.memberships where company_id = $1 and role <> 'owner' returning id",
+      },
+      audit_log: {
+        select: 'select id from app.audit_log where company_id = $1',
+        insert: `insert into app.audit_log (company_id, actor_user_id, action, target_type, target_id, trace_id)
+                 values ($1, auth.uid(), 'company.updated', 'company', $1, '${TRACE}') returning id`,
+        update: "update app.audit_log set action = 'company.updated' where company_id = $1 returning id",
+        delete: 'delete from app.audit_log where company_id = $1 returning id',
+      },
+    };
+
+    const EXPECTED: Record<Table, Record<Op, Expected>> = {
+      companies: { select: 'rls', insert: 'acl', update: 'rls', delete: 'acl' },
+      memberships: { select: 'rls', insert: 'acl', update: 'acl', delete: 'rls' },
+      audit_log: { select: 'rls', insert: 'acl', update: 'acl', delete: 'acl' },
+    };
+
+    const CASES = (Object.keys(SQL) as Table[]).flatMap((table) =>
+      (Object.keys(SQL[table]) as Op[]).map((op) => ({ table, op, expected: EXPECTED[table][op] })),
+    );
+    const RLS_CASES = CASES.filter((c) => c.expected === 'rls');
+    const ACL_CASES = CASES.filter((c) => c.expected === 'acl');
+
+    let staffB: string;
+
+    // B ganha um staff, para que DELETE em memberships tenha uma linha que o owner poderia apagar.
+    beforeEach(async () => {
+      staffB = await createUser(db);
+      await addMember(companyB, staffB, 'staff');
+    });
+
+    // Retrato de B visto pelo próprio owner (sem depender de superusuário, que o Supabase não tem).
+    const snapshotB = () =>
+      as(ownerB, companyB, async (tx) => ({
+        companies: await tx.query('select id, name, updated_at from app.companies order by id'),
+        memberships: await tx.query('select id, user_id, role, is_default from app.memberships order by id'),
+        audit: await count(tx, 'select 1 from app.audit_log'),
+      }));
+
+    it.each(RLS_CASES)('controle: $op em $table funciona na própria empresa (owner de A)', async ({ table, op }) => {
+      const rows = await as(ownerA, companyA, (tx) => tx.query(SQL[table][op], [companyA]));
+      expect(rows.length).toBeGreaterThan(0);
+    });
+
+    it.each(RLS_CASES)('$op em $table de B, com claim de A: 0 linhas, B intacta', async ({ table, op }) => {
+      const before = await snapshotB();
+      expect(await as(ownerA, companyA, (tx) => tx.query(SQL[table][op], [companyB]))).toEqual([]);
+      expect(await snapshotB()).toEqual(before);
+    });
+
+    it.each(RLS_CASES)('$op em $table de B, com claim forjado de B: 0 linhas, B intacta', async ({ table, op }) => {
+      const before = await snapshotB();
+      expect(await as(ownerA, companyB, (tx) => tx.query(SQL[table][op], [companyB]))).toEqual([]);
+      expect(await snapshotB()).toEqual(before);
+    });
+
+    it.each(ACL_CASES)('$op em $table: negado pela ACL, até na própria empresa', async ({ table, op }) => {
+      await expect(as(ownerA, companyA, (tx) => tx.query(SQL[table][op], [companyA]))).rejects.toThrow(
+        /permission denied/,
+      );
+      await expect(as(ownerA, companyB, (tx) => tx.query(SQL[table][op], [companyB]))).rejects.toThrow(
+        /permission denied/,
+      );
+    });
+
+    it.each(RLS_CASES)('$op em $table: admin removido, com o claim antigo, não alcança nada', async ({ table, op }) => {
+      await as(ownerA, companyA, (tx) => tx.query('delete from app.memberships where user_id = $1', [adminA]));
+      expect(await as(adminA, companyA, (tx) => tx.query(SQL[table][op], [companyA]))).toEqual([]);
+    });
+
+    it.each(CASES)('$op em $table: anon é negado', async ({ table, op }) => {
+      await expect(asRole(db, 'anon', (tx) => tx.query(SQL[table][op], [companyA]))).rejects.toThrow(
+        /permission denied/,
+      );
+    });
+  });
+
   describe('papéis dentro da empresa', () => {
     it('staff não altera a empresa; admin altera', async () => {
       const byStaff = await as(staffA, companyA, (tx) =>

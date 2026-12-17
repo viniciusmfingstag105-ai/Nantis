@@ -268,11 +268,15 @@ as $$
   );
 $$;
 
+-- Sem superusuário (postgres do Supabase), o novo dono precisa de CREATE no schema da função. O CREATE
+-- vale só durante a troca de dono, na mesma transação da migration; a posse fica, o CREATE não.
+grant create on schema app, app_api to nantis_definer;
 alter function app.current_company_id() owner to nantis_definer;
 alter function app.current_member_role() owner to nantis_definer;
 alter function app.create_company(text, text) owner to nantis_definer;
 alter function app.write_audit(text, text, uuid, text) owner to nantis_definer;
 alter function app_api.membership_in_other_company(uuid) owner to nantis_definer;
+revoke create on schema app, app_api from nantis_definer;
 
 -- ---------------------------------------------------------------------------------------------
 -- RLS: ligado e forçado; sem política, nada passa

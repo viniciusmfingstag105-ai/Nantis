@@ -84,3 +84,54 @@ describe.runIf(!process.env.TEST_DATABASE_URL)('ajuste D: papéis preexistentes 
     await expect(migrateWith(setup)).rejects.toThrow(message);
   });
 });
+
+// O PGlite aplica as migrations como superusuário, que pula checagens que o Supabase faz: lá quem
+// aplica é `postgres`, sem SUPERUSER. Aqui um papel `migrator` com o que o postgres do Supabase tem
+// (CREATEROLE, CREATE no banco, USAGE em auth sem GRANT OPTION, REFERENCES em auth.users, ADMIN em
+// authenticated) aplica todas as migrations, numa transação desfeita no fim.
+describe.runIf(!process.env.TEST_DATABASE_URL)('migrations aplicadas sem superusuário (como no Supabase)', () => {
+  let db: TestDatabase;
+
+  beforeAll(async () => {
+    db = await createTestDatabase({ migrate: false });
+  });
+
+  afterAll(async () => {
+    await db.close();
+  });
+
+  const RUNNER = `
+    create role migrator nologin createrole;
+    grant usage on schema auth to migrator;
+    grant references on auth.users to migrator;
+    grant authenticated to migrator with admin option;
+    do $$ begin execute format('grant create on database %I to migrator', current_database()); end $$;
+  `;
+
+  /** Aplica as migrations como `migrator`, roda `after` (ainda como migrator) e desfaz tudo. */
+  const asMigrator = async <T>(after: () => Promise<T>) => {
+    await db.exec('begin');
+    try {
+      await db.exec(RUNNER);
+      await db.exec('set local role migrator');
+      for (const name of migrationFiles()) await db.exec(migrationSql(name));
+      return await after();
+    } finally {
+      await db.exec('rollback');
+    }
+  };
+
+  it('ajuste F: as funções passam a nantis_definer, que não fica com CREATE nos schemas', async () => {
+    const result = await asMigrator(async () => {
+      const [row] = await db.query(`
+        select
+          (select count(*)::int from pg_proc
+           where pronamespace in ('app'::regnamespace, 'app_api'::regnamespace)
+             and proowner = 'nantis_definer'::regrole) as definer_functions,
+          has_schema_privilege('nantis_definer', 'app', 'CREATE') as create_app,
+          has_schema_privilege('nantis_definer', 'app_api', 'CREATE') as create_app_api`);
+      return row;
+    });
+    expect(result).toEqual({ definer_functions: 5, create_app: false, create_app_api: false });
+  });
+});

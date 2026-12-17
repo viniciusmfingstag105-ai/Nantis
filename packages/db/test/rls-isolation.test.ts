@@ -416,6 +416,12 @@ describe('isolamento entre empresas (RLS)', () => {
           to_regproc('app.jwt_claims') is null as no_jwt_claims,
           to_regproc('app.current_user_id') is null as no_current_user_id`);
       expect(fns).toEqual({ no_jwt_claims: true, no_current_user_id: true });
+      // Ajuste F: o CREATE usado na troca de dono das funções não fica.
+      const [schemas] = await db.query(`
+        select
+          has_schema_privilege('nantis_definer', 'app', 'CREATE') as create_app,
+          has_schema_privilege('nantis_definer', 'app_api', 'CREATE') as create_app_api`);
+      expect(schemas).toEqual({ create_app: false, create_app_api: false });
     });
   });
 

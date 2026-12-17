@@ -29,6 +29,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Histórico completo: check:migrations compara com a base do PR.
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -36,11 +39,40 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:markers
+      # Migration já existente nunca muda (ADR-0003).
+      - run: pnpm check:migrations
+        env:
+          MIGRATIONS_BASE_REF: ${{ github.event.pull_request.base.sha || 'origin/main' }}
       - run: pnpm format:check
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
-      # Quando o banco de teste existir, adicione aqui:
-      # - run: pnpm test:isolation   # teste de isolamento entre empresas (bloqueante)
+      # Teste de isolamento entre empresas (bloqueante), no PGlite.
+      - run: pnpm test:isolation
+      # Quando as skills existirem, adicione aqui:
       # - run: pnpm test:ai-adversarial  # suíte adversarial das skills (bloqueante)
       - run: pnpm audit --audit-level=high
+
+  banco-supabase:
+    name: Testes do banco no Postgres real do Supabase
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      # Sobe só o Postgres do Supabase (imagem real: papéis, schema auth) e aplica as migrations.
+      - run: supabase db start --workdir packages/db
+      # Mesma suíte do PGlite, contra o banco real: pega diferenças entre o shim e o Supabase.
+      # Credenciais padrão do banco local e descartável do CLI; não é segredo.
+      - run: pnpm --filter @nantis/db test
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
+      - if: always()
+        run: supabase stop --workdir packages/db --no-backup

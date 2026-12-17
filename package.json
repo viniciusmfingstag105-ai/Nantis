@@ -14,7 +14,9 @@
     "format": "prettier --write \"**/*.{ts,tsx,js,mjs,cjs,json}\"",
     "format:check": "prettier --check \"**/*.{ts,tsx,js,mjs,cjs,json}\"",
     "check:markers": "node scripts/markers.mjs check",
-    "report:markers": "node scripts/markers.mjs report"
+    "report:markers": "node scripts/markers.mjs report",
+    "check:migrations": "node scripts/check-migrations.mjs",
+    "test:isolation": "pnpm --filter @nantis/db test:isolation"
   },
   "devDependencies": {
     "@nantis/config": "workspace:*",

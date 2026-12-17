@@ -1,0 +1,67 @@
+#!/usr/bin/env node
+/**
+ * Garante que migrations já existentes nunca mudam (regra da Etapa 1, ADR-0003).
+ *
+ * Uso: node scripts/check-migrations.mjs [ref-base]   (padrão: MIGRATIONS_BASE_REF ou origin/main)
+ * Regras:
+ *   - Toda migration em packages/db/supabase/migrations segue AAAAMMDDHHMMSS_nome.sql.
+ *   - Comparado à base (merge-base com HEAD, incluindo mudanças não commitadas), nenhuma migration
+ *     existente pode ser alterada, apagada ou renomeada. Mudança = migration nova.
+ *   - Migration nova precisa vir depois (em ordem) de todas as que já existem na base.
+ * Sem a ref de base (ex.: clone raso), avisa e não bloqueia; o CI busca o histórico completo.
+ */
+import { execFileSync } from 'node:child_process';
+import { readdirSync } from 'node:fs';
+
+const DIR = 'packages/db/supabase/migrations';
+const NAME = /^\d{14}_[a-z0-9_]+\.sql$/;
+const base = process.argv[2] ?? process.env.MIGRATIONS_BASE_REF ?? 'origin/main';
+const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+const lines = (text) => text.split('\n').filter(Boolean);
+const errors = [];
+
+const current = readdirSync(DIR).filter((name) => name.endsWith('.sql'));
+for (const name of current) {
+  if (!NAME.test(name)) errors.push(`${name}: nome fora do formato AAAAMMDDHHMMSS_nome.sql`);
+}
+
+let mergeBase = '';
+try {
+  mergeBase = git('merge-base', base, 'HEAD');
+} catch {
+  process.stdout.write(`check-migrations: ref de base "${base}" não encontrada; imutabilidade não verificada.\n`);
+}
+
+if (mergeBase) {
+  // Migrations da base; pasta ausente na base = nenhuma.
+  let baseFiles = [];
+  try {
+    baseFiles = lines(git('ls-tree', '--name-only', `${mergeBase}:${DIR}`));
+  } catch {
+    baseFiles = [];
+  }
+  // Alteradas ou apagadas (rastreadas pelo git, commitadas ou não).
+  for (const line of lines(git('diff', '--name-status', '--no-renames', mergeBase, '--', DIR))) {
+    const [status, path] = line.split('\t');
+    if (status !== 'A') {
+      errors.push(`${path}: migration existente ${status === 'D' ? 'apagada' : 'alterada'} (crie uma nova)`);
+    }
+  }
+  // Novas = as da pasta (inclusive não rastreadas) que não existem na base.
+  const latestBase =
+    baseFiles
+      .filter((name) => NAME.test(name))
+      .sort()
+      .at(-1) ?? '';
+  for (const name of current.filter((file) => !baseFiles.includes(file))) {
+    if (name <= latestBase) errors.push(`${name}: migration nova precisa vir depois de ${latestBase}`);
+  }
+}
+
+if (errors.length > 0) {
+  process.stderr.write(
+    `check-migrations: ${errors.length} problema(s):\n${errors.map((e) => `  - ${e}`).join('\n')}\n`,
+  );
+  process.exit(1);
+}
+process.stdout.write(`check-migrations: OK (${current.length} migration(s)${mergeBase ? `, base ${base}` : ''}).\n`);

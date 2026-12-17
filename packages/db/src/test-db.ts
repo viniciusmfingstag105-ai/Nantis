@@ -118,6 +118,25 @@ export async function createUser(db: TestDatabase): Promise<string> {
   return id;
 }
 
+/**
+ * Esvazia as tabelas do schema `app`, para cada teste começar do zero reaproveitando o mesmo banco.
+ *
+ * Regras: subir um PGlite custa ~320 MB e segundos; um por arquivo, limpo entre os testes, mantém a
+ * suíte estável numa máquina de 8 GB. A trava contra TRUNCATE de `audit_log` fica desligada só dentro
+ * da transação e volta ligada mesmo se algo falhar (rollback). `auth.users` fica: os ids são aleatórios
+ * e, no Supabase real, limpar o schema `auth` exige privilégios que o teste não deve ter.
+ * Segurança: só para bancos de teste; nunca é chamada pela API.
+ *
+ * @param db banco de teste
+ */
+export async function resetDatabase(db: TestDatabase): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.query('alter table app.audit_log disable trigger audit_log_reject_truncate');
+    await tx.query('truncate app.audit_log, app.memberships, app.companies');
+    await tx.query('alter table app.audit_log enable trigger audit_log_reject_truncate');
+  });
+}
+
 function createPglite(): TestDatabase {
   const pglite = new PGlite();
   return {

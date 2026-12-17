@@ -1,6 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-import { asRole, asUser, createTestDatabase, createUser } from '../src/test-db.js';
+import { asRole, asUser, createTestDatabase, createUser, resetDatabase } from '../src/test-db.js';
 import type { TestDatabase } from '../src/test-db.js';
 
 const TRACE = '0af7651916cd43dd8448eb211c80319c';
@@ -21,6 +21,10 @@ describe('app.custom_access_token_hook', () => {
 
   afterAll(async () => {
     await db.close();
+  });
+
+  beforeEach(async () => {
+    await resetDatabase(db);
   });
 
   const createCompany = async (userId: string, name: string) => {

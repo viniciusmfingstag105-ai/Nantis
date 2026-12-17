@@ -1,6 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-import { asRole, asUser, createTestDatabase, createUser } from '../src/test-db.js';
+import { asRole, asUser, createTestDatabase, createUser, resetDatabase } from '../src/test-db.js';
 import type { Queryable, TestDatabase } from '../src/test-db.js';
 
 // Teste de isolamento entre empresas no banco (bloqueante no CI). Roda no PGlite (local) e contra o
@@ -11,8 +11,18 @@ const TRACE = '0af7651916cd43dd8448eb211c80319c';
 
 type Role = 'owner' | 'admin' | 'staff';
 
+// Um banco por arquivo, esvaziado antes de cada teste (veja vitest.config.ts).
+let db: TestDatabase;
+
+beforeAll(async () => {
+  db = await createTestDatabase();
+});
+
+afterAll(async () => {
+  await db.close();
+});
+
 describe('isolamento entre empresas (RLS)', () => {
-  let db: TestDatabase;
   // Empresa A: owner, admin e staff. Empresa B: owner. Sem vínculo: outsider.
   let companyA: string;
   let companyB: string;
@@ -53,8 +63,9 @@ describe('isolamento entre empresas (RLS)', () => {
       return row?.name;
     });
 
-  beforeAll(async () => {
-    db = await createTestDatabase();
+  // Cada teste parte das mesmas fixtures, sem depender do que o anterior alterou.
+  beforeEach(async () => {
+    await resetDatabase(db);
     [ownerA, adminA, staffA, ownerB, outsider] = (await Promise.all(
       Array.from({ length: 5 }, () => createUser(db)),
     )) as [string, string, string, string, string];
@@ -62,10 +73,6 @@ describe('isolamento entre empresas (RLS)', () => {
     companyB = await createCompany(ownerB, 'Clínica B');
     await addMember(companyA, adminA, 'admin');
     await addMember(companyA, staffA, 'staff');
-  });
-
-  afterAll(async () => {
-    await db.close();
   });
 
   describe('ajuste A: funções security definer sem recursão nem negação total', () => {
@@ -331,15 +338,13 @@ describe('isolamento entre empresas (RLS)', () => {
 // Comportamento real da sessão de login da API. SET SESSION AUTHORIZATION exige superusuário, que só
 // existe no PGlite; no Postgres do CI vale a checagem de privilégios acima.
 describe.runIf(!process.env.TEST_DATABASE_URL)('ajuste C: sessão logada como nantis_api (PGlite)', () => {
-  let db: TestDatabase;
-
+  // Mesmo banco do arquivo; a sessão volta ao superusuário no fim, para não vazar para outro bloco.
   beforeAll(async () => {
-    db = await createTestDatabase();
     await db.exec('set session authorization nantis_api');
   });
 
   afterAll(async () => {
-    await db.close();
+    await db.exec('reset session authorization');
   });
 
   it('sem SET ROLE não lê nada do schema app', async () => {

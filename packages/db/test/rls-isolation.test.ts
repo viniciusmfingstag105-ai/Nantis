@@ -580,6 +580,15 @@ describe('isolamento entre empresas (RLS)', () => {
       });
     });
 
+    it('request.jwt.claim vazio não conta: vale request.jwt.claims (empresa A)', async () => {
+      expect(await withLegacy({ 'request.jwt.claim': '' }, current)).toEqual({
+        jwt_company: companyA,
+        company: companyA,
+        role: 'staff',
+        visible: [companyA],
+      });
+    });
+
     it('request.jwt.claim.company_id avulso (legado) é ignorado: vale o company_id de request.jwt.claims', async () => {
       expect(await withLegacy({ 'request.jwt.claim.company_id': companyB }, current)).toEqual({
         jwt_company: companyA,

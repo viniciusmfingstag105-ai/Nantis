@@ -66,9 +66,10 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # Versão fixa: o job só muda quando o projeto muda. Atualize de propósito, num commit próprio.
       - uses: supabase/setup-cli@v1
         with:
-          version: latest
+          version: 3.7.0
       # Sobe só o Postgres do Supabase (imagem real: papéis, schema auth) e aplica as migrations.
       - run: supabase db start --workdir packages/db
       # Mesma suíte do PGlite, contra o banco real: pega diferenças entre o shim e o Supabase.

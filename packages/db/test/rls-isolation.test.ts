@@ -258,10 +258,53 @@ describe('isolamento entre empresas (RLS)', () => {
       );
     });
 
-    it.each(RLS_CASES)('$op em $table: admin removido, com o claim antigo, não alcança nada', async ({ table, op }) => {
-      await as(ownerA, companyA, (tx) => tx.query('delete from app.memberships where user_id = $1', [adminA]));
-      expect(await as(adminA, companyA, (tx) => tx.query(SQL[table][op], [companyA]))).toEqual([]);
-    });
+    // Controle positivo sem efeito: roda a operação e desfaz, para não gastar as linhas do caso real.
+    const ROLLBACK = new Error('rollback do controle');
+    const dryRun = async (userId: string, companyId: string, sql: string, params: unknown[]) => {
+      let rows: unknown[] = [];
+      await as(userId, companyId, async (tx) => {
+        rows = await tx.query(sql, params);
+        throw ROLLBACK;
+      }).catch((error: unknown) => {
+        if (error !== ROLLBACK) throw error;
+      });
+      return rows;
+    };
+
+    // Membro de A e de B: o claim ativo decide. Owner nas duas, para UPDATE e DELETE valerem em B.
+    const DUAL_CASES = RLS_CASES.filter(
+      ({ table, op }) =>
+        (table === 'companies' && (op === 'select' || op === 'update')) || (table === 'memberships' && op === 'delete'),
+    );
+
+    it.each(DUAL_CASES)(
+      '$op em $table de B: membro de A e B com claim ativo de A não alcança; com claim de B, alcança',
+      async ({ table, op }) => {
+        const dual = await createUser(db);
+        await addMember(companyA, dual, 'owner');
+        await addMember(companyB, dual, 'owner');
+        const before = await snapshotB();
+        expect(await as(dual, companyA, (tx) => tx.query(SQL[table][op], [companyB]))).toEqual([]);
+        expect(await snapshotB()).toEqual(before);
+        expect((await dryRun(dual, companyB, SQL[table][op], [companyB])).length).toBeGreaterThan(0);
+      },
+    );
+
+    // Removido: owner no DELETE de vínculos (só o owner apagaria; com admin o zero não provaria nada),
+    // admin no resto. Nenhuma política remove um owner, então o teste remove pela conexão do teste e
+    // exige que a linha tenha mesmo saído.
+    it.each(RLS_CASES)(
+      '$op em $table: membro removido, com o claim antigo, não alcança nada',
+      async ({ table, op }) => {
+        const role: Role = op === 'delete' ? 'owner' : 'admin';
+        const removed = await createUser(db);
+        await addMember(companyA, removed, role);
+        expect((await dryRun(removed, companyA, SQL[table][op], [companyA])).length).toBeGreaterThan(0);
+        const gone = await db.query('delete from app.memberships where user_id = $1 returning id', [removed]);
+        expect(gone).toHaveLength(1);
+        expect(await as(removed, companyA, (tx) => tx.query(SQL[table][op], [companyA]))).toEqual([]);
+      },
+    );
 
     it.each(CASES)('$op em $table: anon é negado', async ({ table, op }) => {
       await expect(asRole(db, 'anon', (tx) => tx.query(SQL[table][op], [companyA]))).rejects.toThrow(

@@ -532,6 +532,64 @@ describe('isolamento entre empresas (RLS)', () => {
     });
   });
 
+  // No Supabase, auth.jwt() devolve o JSON inteiro de request.jwt.claim (legado) se existir, senão o
+  // de request.jwt.claims; não há mistura de chaves entre os dois, e request.jwt.claim.company_id
+  // (claim avulso do PostgREST antigo) não entra. A empresa atual tem de seguir exatamente auth.jwt(),
+  // como a identidade segue auth.uid() no ajuste C; senão RLS e funções olhariam empresas diferentes.
+  describe('ajuste K: empresa atual segue auth.jwt() quando request.jwt.claim e request.jwt.claims divergem', () => {
+    const withLegacy = <T>(settings: Record<string, string>, fn: (tx: Queryable) => Promise<T>) =>
+      as(staffA, companyA, async (tx) => {
+        for (const [key, value] of Object.entries(settings)) {
+          await tx.query('select set_config($1, $2, true)', [key, value]);
+        }
+        return fn(tx);
+      });
+
+    const current = (tx: Queryable) =>
+      tx
+        .query<{ jwt_company: string | null; company: string | null; role: string | null; visible: string[] }>(
+          `select
+             auth.jwt() ->> 'company_id' as jwt_company,
+             app.current_company_id() as company,
+             app.current_member_role()::text as role,
+             coalesce((select array_agg(id order by id) from app.companies), '{}') as visible`,
+        )
+        .then(([row]) => row);
+
+    beforeEach(async () => {
+      await addMember(companyB, staffA, 'admin');
+    });
+
+    it('request.jwt.claim com company_id de B vence request.jwt.claims com A', async () => {
+      const legacy = JSON.stringify({ sub: staffA, role: 'authenticated', company_id: companyB });
+      expect(await withLegacy({ 'request.jwt.claim': legacy }, current)).toEqual({
+        jwt_company: companyB,
+        company: companyB,
+        role: 'admin',
+        visible: [companyB],
+      });
+    });
+
+    it('request.jwt.claim sem company_id vence: sem empresa atual, nada visível (não cai para claims)', async () => {
+      const legacy = JSON.stringify({ sub: staffA, role: 'authenticated' });
+      expect(await withLegacy({ 'request.jwt.claim': legacy }, current)).toEqual({
+        jwt_company: null,
+        company: null,
+        role: null,
+        visible: [],
+      });
+    });
+
+    it('request.jwt.claim.company_id avulso (legado) é ignorado: vale o company_id de request.jwt.claims', async () => {
+      expect(await withLegacy({ 'request.jwt.claim.company_id': companyB }, current)).toEqual({
+        jwt_company: companyA,
+        company: companyA,
+        role: 'staff',
+        visible: [companyA],
+      });
+    });
+  });
+
   describe('company_id enviado pelo cliente é ignorado', () => {
     it('create_company não recebe company_id: só nome e traceId', async () => {
       const [row] = await db.query<{ args: string }>(

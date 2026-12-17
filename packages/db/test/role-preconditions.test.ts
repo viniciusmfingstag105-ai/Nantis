@@ -95,6 +95,12 @@ describe.runIf(!process.env.TEST_DATABASE_URL)('migrations aplicadas pelo própr
   // aplica é `postgres`, sem SUPERUSER. Aqui um papel `migrator` com o que o postgres do Supabase tem
   // (CREATEROLE, CREATE no banco, USAGE em auth sem GRANT OPTION, REFERENCES em auth.users, ADMIN em
   // authenticated) aplica todas as migrations, numa transação desfeita no fim.
+  // Diferença consciente: o postgres do Supabase também tem LOGIN, CREATEDB, REPLICATION e BYPASSRLS;
+  // o migrator não. Não muda F nem G: LOGIN só serve para abrir conexão (aqui é SET ROLE na mesma
+  // sessão); nenhuma migration cria banco nem usa replicação; e nenhuma lê ou grava linhas sob RLS
+  // como quem aplica, enquanto G roda as funções como authenticated → nantis_definer, sem BYPASSRLS.
+  // F e G dependem só de CREATEROLE, CREATE no banco e dos privilégios em auth, que o migrator tem
+  // como lá. Atributo a menos só pode fazer a migration falhar aqui, nunca passar onde lá falharia.
   describe('migrations aplicadas sem superusuário (como no Supabase)', () => {
     const RUNNER = `
     create role migrator nologin createrole;

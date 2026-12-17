@@ -24,6 +24,8 @@ describe('banco de teste: SET LOCAL ROLE aplica o RLS', () => {
       create table public.rls_probe (id int primary key, owner uuid not null);
       alter table public.rls_probe enable row level security;
       alter table public.rls_probe force row level security;
+      -- No Supabase, as default privileges de public dão tudo a anon e authenticated em tabela nova.
+      revoke all on public.rls_probe from anon, authenticated;
       grant select on public.rls_probe to authenticated;
       create policy probe_owner on public.rls_probe for select to authenticated using (owner = auth.uid());
     `);

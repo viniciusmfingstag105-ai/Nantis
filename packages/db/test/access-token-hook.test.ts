@@ -14,12 +14,18 @@ const eventFor = (userId: string, claims: Record<string, unknown> = {}) => ({
 
 describe('app.custom_access_token_hook', () => {
   let db: TestDatabase;
+  // Conexão que chama o hook. No Supabase real (CI), entra como supabase_auth_admin, como o Auth faz:
+  // lá `postgres` não é membro desse papel e não pode assumi-lo. No PGlite, é a mesma conexão.
+  let hookDb: TestDatabase;
 
   beforeAll(async () => {
     db = await createTestDatabase();
+    const authUrl = process.env.TEST_AUTH_DATABASE_URL;
+    hookDb = authUrl && db.kind === 'postgres' ? await createTestDatabase({ url: authUrl }) : db;
   });
 
   afterAll(async () => {
+    if (hookDb !== db) await hookDb.close();
     await db.close();
   });
 
@@ -36,7 +42,7 @@ describe('app.custom_access_token_hook', () => {
 
   // O Supabase Auth chama o hook como supabase_auth_admin.
   const runHook = async (event: Record<string, unknown>) => {
-    const [row] = await asRole(db, 'supabase_auth_admin', (tx) =>
+    const [row] = await asRole(hookDb, 'supabase_auth_admin', (tx) =>
       tx.query<{ result: { claims: Record<string, unknown> } }>('select app.custom_access_token_hook($1) as result', [
         JSON.stringify(event),
       ]),

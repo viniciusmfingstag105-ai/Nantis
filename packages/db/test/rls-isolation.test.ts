@@ -596,6 +596,7 @@ describe('isolamento entre empresas (RLS)', () => {
           has_function_privilege('nantis_api', ${fn}, 'EXECUTE') as api_execute,
           has_schema_privilege('authenticated', 'app_api', 'USAGE') as authenticated_usage,
           has_function_privilege('authenticated', ${fn}, 'EXECUTE') as authenticated_execute,
+          has_schema_privilege('anon', 'app_api', 'USAGE') as anon_usage,
           has_function_privilege('anon', ${fn}, 'EXECUTE') as anon_execute,
           has_function_privilege('supabase_auth_admin', ${fn}, 'EXECUTE') as auth_admin_execute`);
       expect(row).toEqual({
@@ -606,6 +607,7 @@ describe('isolamento entre empresas (RLS)', () => {
         api_execute: true,
         authenticated_usage: false,
         authenticated_execute: false,
+        anon_usage: false,
         anon_execute: false,
         auth_admin_execute: false,
       });
